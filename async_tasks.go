@@ -282,6 +282,9 @@ func (r *Runtime) prepareAsyncContext(ctx context.Context, p Principal) (context
 	if r.opts.PrepareAsync == nil {
 		return nil, func() {}, auth.ErrUnavailable
 	}
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return nil, func() {}, err
+	}
 	hookCtx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
 	prepared, err := r.opts.PrepareAsync(WithPrincipal(hookCtx, p), p)
 	if err != nil || prepared == nil {
@@ -362,11 +365,23 @@ func (r *Runtime) stopAgentWorker() {
 	}
 }
 
+// A previous managed owner's claim may still be in flight. Absence of a
+// run is not authority to dispatch it again, even during ordinary polling.
+func (r *Runtime) interruptedAgentTask() rhiza.SQLStatement {
+	if r.isManaged() {
+		return rhiza.SQLStatement{SQL: `UPDATE agent_tasks SET state='blocked',failure_category=? WHERE state='running'`, Args: []any{FailureRequestConflict}}
+	}
+	return rhiza.SQLStatement{SQL: `UPDATE agent_tasks SET state='queued' WHERE state='running' AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`}
+}
+
 func (r *Runtime) reconcileAgentTasks(ctx context.Context) error {
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return err
+	}
 	return r.mutate(ctx, []rhiza.SQLStatement{
 		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`},
 		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM run_cancellations WHERE run_cancellations.workspace=agent_tasks.workspace AND run_cancellations.request_id=agent_tasks.request_id)`},
-		{SQL: `UPDATE agent_tasks SET state='queued' WHERE state='running' AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`},
+		r.interruptedAgentTask(),
 	})
 }
 
@@ -397,11 +412,22 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 }
 
 func (r *Runtime) claimAgentTask(ctx context.Context) (agentTask, bool, error) {
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return agentTask{}, false, err
+	}
+	// The poll is only a hint. A concurrent enqueue wakes the worker; the
+	// fenced conditional update below remains the authority to dispatch.
+	if r.isManaged() {
+		rows, err := r.query(ctx, `SELECT 1 FROM agent_tasks WHERE state IN ('queued','running') LIMIT 1`)
+		if err != nil || len(rows) == 0 {
+			return agentTask{}, false, err
+		}
+	}
 	r.cancelMu.Lock()
 	defer r.cancelMu.Unlock()
 	if err := r.mutate(ctx, []rhiza.SQLStatement{
 		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`},
-		{SQL: `UPDATE agent_tasks SET state='queued' WHERE state='running' AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`},
+		r.interruptedAgentTask(),
 	}); err != nil {
 		return agentTask{}, false, err
 	}
@@ -429,6 +455,9 @@ func (r *Runtime) claimAgentTask(ctx context.Context) (agentTask, bool, error) {
 }
 
 func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return
+	}
 	req, err := decodeAgentTask(task.request)
 	if err != nil {
 		r.blockAgentTask(task.workspace, task.requestID, errors.Join(ErrInvalidInput, err))
@@ -464,6 +493,9 @@ func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
 		return
 	}
 	workerCtx := context.WithValue(base, agentTaskWorkerKey{}, true)
+	if err := r.CheckManagedOwner(workerCtx); err != nil {
+		return
+	}
 	_, runErr := r.Run(workerCtx, req)
 	r.finishAgentTask(ctx, task, runErr)
 }
@@ -494,8 +526,7 @@ func (r *Runtime) finishAgentTask(ctx context.Context, task agentTask, runErr er
 		return
 	}
 	if ctx.Err() != nil {
-		// Leave running intent for startup reconciliation instead of turning a
-		// process shutdown into a permanently blocked task.
+		// Reconciliation distinguishes direct shutdown from managed handoff.
 		return
 	}
 	r.blockAgentTask(task.workspace, task.requestID, runErr)

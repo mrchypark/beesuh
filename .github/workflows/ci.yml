@@ -87,6 +87,9 @@ jobs:
           baseline=$(go list -mod=readonly -modfile="$work/baseline.mod" -m -f '{{.Version}}' github.com/mrchypark/rhiza)
           printf 'Rhiza negative control=%s\n' "$baseline"
           test "$baseline" = v0.22.0
+          # Historical Rhiza lacks the managed host APIs. Keep current local-mode tests.
+          rsync -a --exclude='/.git' --exclude='/managed*.go' ./ "$work/src/"
+          cd "$work/src"
           baseline_status=0
           go test -mod=readonly -modfile="$work/baseline.mod" -count=1 -timeout 120s -v \
             -run '^TestRhizaQueryCancellationKeepsHTTPCategory$' ./httpapi \
@@ -97,21 +100,33 @@ jobs:
             grep -F -- "--- FAIL: TestRhizaQueryCancellationKeepsHTTPCategory/$mode (" "$work/baseline-query.log"
           done
           test "$(grep -c 'Query lost context cause:' "$work/baseline-query.log")" -eq 2
-      - name: Retained local data from Rhiza v0.23.3 to v0.27.5
+      - name: Retained local data from Rhiza v0.38.0 to v0.40.0
         shell: sh
         run: |
           set -eu
           work=$(mktemp -d "$RUNNER_TEMP/beesuh-rhiza-upgrade.XXXXXXXX")
-          trap 'rm -rf "$work"' EXIT
-          git show "$RECOVERY_BASELINE_SHA:go.mod" > "$work/seed.mod"
-          git show "$RECOVERY_BASELINE_SHA:go.sum" > "$work/seed.sum"
+          cleanup_seed() {
+            for file in "$work/seed.mod" "$work/seed.sum" "$work/seed.test" "$work/reopen.log"; do
+              if test -f "$file"; then unlink "$file"; fi
+            done
+            rmdir "$work"
+          }
+          trap cleanup_seed EXIT
+          cp go.mod "$work/seed.mod"
+          cp go.sum "$work/seed.sum"
+          go mod edit -modfile="$work/seed.mod" -require=github.com/mrchypark/rhiza@v0.38.0
+          go mod download -modfile="$work/seed.mod" github.com/mrchypark/rhiza
           seed=$(go list -mod=readonly -modfile="$work/seed.mod" -m -f '{{.Version}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
           candidate=$(go list -mod=readonly -m -f '{{.Version}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
           printf 'Rhiza seed=%s verify=%s\n' "$seed" "$candidate"
-          test "$seed" = "$(printf '%s\n' v0.23.3 v0.11.3)"
-          test "$candidate" = "$(printf '%s\n' v0.27.5 v0.13.0)"
+          test "$seed" = "$(printf '%s\n' v0.38.0 v0.17.0)"
+          test "$candidate" = "$(printf '%s\n' v0.40.0 v0.17.0)"
+          # The normal suite separately verifies a same-version crash and reopen.
           go test -mod=readonly -modfile="$work/seed.mod" -c -o "$work/seed.test" .
-          BEESUH_RECOVERY_SEED_BINARY="$work/seed.test" go test -mod=readonly -count=1 -timeout 120s -v -run '^TestSingleNodeDurableRecovery$' .
+          BEESUH_RECOVERY_SEED_BINARY="$work/seed.test" go test -mod=readonly -count=1 -timeout 120s -v -run '^TestSingleNodeDurableRecovery$' . >"$work/reopen.log" 2>&1
+          cat "$work/reopen.log"
+          grep -F 'killed with SIGKILL and reaped; reopening same DataDir' "$work/reopen.log"
+          grep -F 'committed run and exact journal preserved; replay dispatched zero model calls; new run used recovered history' "$work/reopen.log"
 
   opencode-plugin:
     needs: release-ref

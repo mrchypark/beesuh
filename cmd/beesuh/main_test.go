@@ -52,6 +52,89 @@ func TestCloseWithError(t *testing.T) {
 	}
 }
 
+func TestStorageInitRejectsRhizaOperatorEnvironment(t *testing.T) {
+	for _, name := range []string{"RHIZA_APP_MODE", "RHIZA_PVC_CONFIG", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID"} {
+		for _, value := range []string{"", "set"} {
+			t.Run(name+"="+value, func(t *testing.T) {
+				data := filepath.Join(t.TempDir(), "data")
+				cmd := exec.Command(os.Args[0], "-test.run=^TestStorageInitProcess$", "--", "-storage-init", "-data-dir", data)
+				for _, env := range os.Environ() {
+					if !strings.HasPrefix(env, "RHIZA_") && !strings.HasPrefix(env, "POD_") && !strings.HasPrefix(env, "BEESUH_TEST_STORAGE_INIT=") {
+						cmd.Env = append(cmd.Env, env)
+					}
+				}
+				cmd.Env = append(cmd.Env, "BEESUH_TEST_STORAGE_INIT=1", name+"="+value)
+				out, err := cmd.CombinedOutput()
+				want := "managed startup requires -listen"
+				if name == "RHIZA_PVC_CONFIG" {
+					want = "RHIZA_PVC_CONFIG conflicts"
+				}
+				if name == "RHIZA_APP_MODE" {
+					want = "invalid or conflicting RHIZA_APP_MODE"
+				}
+				if err == nil || !strings.Contains(string(out), want) {
+					t.Fatalf("expected operator rejection, got %v: %s", err, out)
+				}
+				if _, err := os.Stat(data); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("storage was touched: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestStorageInitDirectEnvironmentBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		env       []string
+		wantError bool
+	}{
+		{"ordinary pod name", []string{"POD_NAME=ordinary"}, false},
+		{"ordinary pod uid", []string{"POD_UID="}, false},
+		{"ordinary pod namespace", []string{"POD_NAMESPACE=ordinary"}, false},
+		{"direct empty pod name", []string{"RHIZA_APP_MODE=direct", "RHIZA_LOCAL=true", "POD_NAME="}, true},
+		{"direct empty pod identity", []string{"RHIZA_APP_MODE=direct", "RHIZA_LOCAL=true", "POD_UID="}, true},
+		{"direct empty pod namespace", []string{"RHIZA_APP_MODE=direct", "RHIZA_LOCAL=true", "POD_NAMESPACE="}, true},
+		{"direct conflicting data directory", []string{"RHIZA_APP_MODE=direct", "RHIZA_LOCAL=true", "RHIZA_DATA_DIR=/different"}, true},
+		{"direct empty data directory", []string{"RHIZA_APP_MODE=direct", "RHIZA_LOCAL=true", "RHIZA_DATA_DIR="}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := filepath.Join(t.TempDir(), "data")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestStorageInitProcess$", "--", "-storage-init", "-data-dir", data)
+			for _, env := range os.Environ() {
+				if !strings.HasPrefix(env, "RHIZA_") && !strings.HasPrefix(env, "POD_") && !strings.HasPrefix(env, "BEESUH_TEST_STORAGE_INIT=") {
+					cmd.Env = append(cmd.Env, env)
+				}
+			}
+			cmd.Env = append(cmd.Env, "BEESUH_TEST_STORAGE_INIT=1")
+			cmd.Env = append(cmd.Env, tc.env...)
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantError {
+				t.Fatalf("got %v: %s", err, out)
+			}
+			if tc.wantError {
+				if _, err := os.Stat(data); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("conflicting configuration touched storage: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestStorageInitAllowsRhizaDirectLocal(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestStorageInitProcess$", "--", "-storage-init", "-data-dir", data)
+	for _, env := range os.Environ() {
+		if !strings.HasPrefix(env, "RHIZA_") && !strings.HasPrefix(env, "POD_") && !strings.HasPrefix(env, "BEESUH_TEST_STORAGE_INIT=") {
+			cmd.Env = append(cmd.Env, env)
+		}
+	}
+	cmd.Env = append(cmd.Env, "BEESUH_TEST_STORAGE_INIT=1", "RHIZA_APP_MODE=direct", "RHIZA_LOCAL=true", "RHIZA_DATA_DIR="+filepath.Join(data, "rhiza"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("direct local init: %v: %s", err, out)
+	}
+}
+
 func TestStorageInitProcess(t *testing.T) {
 	if os.Getenv("BEESUH_TEST_STORAGE_INIT") == "1" {
 		for i, arg := range os.Args {

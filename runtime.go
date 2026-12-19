@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -68,9 +69,12 @@ type Options struct {
 	Authorize       func(context.Context, Principal) error
 	// PrepareAsync reconstructs host-private execution authority from a stored
 	// Principal. The returned context is never persisted.
-	PrepareAsync              func(context.Context, Principal) (context.Context, error)
-	Native                    *NativeOptions
-	DataDir, BackendID        string
+	PrepareAsync       func(context.Context, Principal) (context.Context, error)
+	Native             *NativeOptions
+	DataDir, BackendID string
+	// Storage optionally supplies the Rhiza cluster/object-store settings for
+	// multi-voter operation. The Beesuh data directory remains authoritative.
+	Storage                   *rhiza.Config
 	OpenCode                  opencode.Config
 	Model                     *opencode.Model
 	Permissions               []opencode.PermissionRule
@@ -154,11 +158,28 @@ type runtimeDB interface {
 }
 
 func Open(ctx context.Context, opts Options) (*Runtime, error) {
+	return openRuntime(ctx, opts, nil)
+}
+
+// CheckManagedOwner checks authority immediately before an effect. Direct
+// runtimes use the directory lock instead. Callers may already hold life.RLock.
+func (r *Runtime) CheckManagedOwner(ctx context.Context) error {
+	if db, ok := r.db.(interface{ checkOwner(context.Context) error }); ok {
+		return db.checkOwner(ctx)
+	}
+	return nil
+}
+
+func openRuntime(ctx context.Context, opts Options, db runtimeDB) (*Runtime, error) {
+	direct := db == nil
 	if !opts.Capacity.valid() {
 		return nil, errors.New("beesuh: capacity limits cannot be negative")
 	}
 	opts.Capacity = opts.Capacity.withDefaults()
 	if opts.RequireIdentity {
+		if opts.Native != nil && (opts.Native.BrowserImage != "" || opts.Native.BrowserCDP != "") {
+			return nil, errors.New("beesuh: browser is unavailable in service mode")
+		}
 		if opts.Native == nil || opts.Authorize == nil || opts.ResolveCredential == nil {
 			return nil, errors.New("beesuh: service mode requires native backend, authorization and credential resolvers")
 		}
@@ -179,7 +200,7 @@ func Open(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, errors.New("beesuh: named Conductor targets require service mode")
 	}
 
-	if opts.DataDir == "" || strings.TrimSpace(opts.BackendID) == "" || len(opts.BackendID) > 256 || len(opts.OpenCode.Directory) > 4096 || opts.MaxConcurrent < 1 || opts.MaxWaiting < 0 || opts.MaxConcurrent > 1024 || opts.MaxWaiting > 10000 {
+	if (direct && opts.DataDir == "") || strings.TrimSpace(opts.BackendID) == "" || len(opts.BackendID) > 256 || len(opts.OpenCode.Directory) > 4096 || opts.MaxConcurrent < 1 || opts.MaxWaiting < 0 || opts.MaxConcurrent > 1024 || opts.MaxWaiting > 10000 {
 		return nil, errors.New("beesuh: data directory, backend identity and bounded positive concurrency are required")
 	}
 	if opts.Timeout == 0 {
@@ -224,23 +245,26 @@ func Open(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, f, err := openStorage(ctx, opts.DataDir)
-	if err != nil {
-		return nil, err
+	var f *os.File
+	if direct {
+		db, f, err = openMigratedStorage(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if native != nil && native.browser != nil && opts.DataDir != "" {
+		native.browser.markerPath = filepath.Join(opts.DataDir, "browser-cdp-active")
 	}
 	r := &Runtime{db: db, client: client, native: native, opts: opts, file: f, slots: make(chan struct{}, opts.MaxConcurrent), admission: make(chan struct{}, opts.MaxConcurrent+opts.MaxWaiting), locks: make(map[string]*sessionLock), capacity: opts.Capacity, agentWake: make(chan struct{}, 1)}
 	r.profile = digest(opts.Permissions)
 	if native != nil {
 		r.profile = native.profile
 	}
-	err = db.Migrate(ctx, []rhiza.Migration{{Version: 1, Name: "sessions-and-runs", Statements: []rhiza.SQLStatement{
-		{SQL: `CREATE TABLE sessions (workspace TEXT NOT NULL, session_key TEXT NOT NULL, backend TEXT NOT NULL, directory TEXT NOT NULL, profile TEXT NOT NULL, session_id TEXT NOT NULL, active_request TEXT NOT NULL DEFAULT '', PRIMARY KEY(workspace,session_key))`},
-		{SQL: `CREATE TABLE runs (workspace TEXT NOT NULL, request_id TEXT NOT NULL, session_key TEXT NOT NULL, input_hash TEXT NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(workspace,request_id))`},
-	}}, nativeMigration, connectionMigration, identityMigration, connectionCredentialMigration, workspaceUncertaintyMigration, retentionMigration, connectionRevocationMigration, runsHistoryIndexMigration, pendingCreateMigration, connectionRevocationBackfillMigration, capacityMigration, cancellationMigration, organizationMigration, agentTasksMigration})
+	err = r.CheckManagedOwner(ctx)
 	if err == nil {
 		err = r.pinIdentityMode(ctx)
 	}
-	if err == nil {
+	if err == nil && direct {
 		// This process exclusively owns the directory. startRun atomically
 		// creates a running row and removes its reservation before dispatch.
 		// Surviving reservations therefore represent pre-dispatch work only.
@@ -288,6 +312,26 @@ func Open(ctx context.Context, opts Options) (*Runtime, error) {
 	return r, nil
 }
 
+func storageMigrations() []rhiza.Migration {
+	return []rhiza.Migration{{Version: 1, Name: "sessions-and-runs", Statements: []rhiza.SQLStatement{
+		{SQL: `CREATE TABLE sessions (workspace TEXT NOT NULL, session_key TEXT NOT NULL, backend TEXT NOT NULL, directory TEXT NOT NULL, profile TEXT NOT NULL, session_id TEXT NOT NULL, active_request TEXT NOT NULL DEFAULT '', PRIMARY KEY(workspace,session_key))`},
+		{SQL: `CREATE TABLE runs (workspace TEXT NOT NULL, request_id TEXT NOT NULL, session_key TEXT NOT NULL, input_hash TEXT NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(workspace,request_id))`},
+	}}, nativeMigration, connectionMigration, identityMigration, connectionCredentialMigration, workspaceUncertaintyMigration, retentionMigration, connectionRevocationMigration, runsHistoryIndexMigration, pendingCreateMigration, connectionRevocationBackfillMigration, capacityMigration, cancellationMigration, organizationMigration, agentTasksMigration}
+}
+
+func waitStorageReady(ctx context.Context, db *rhiza.DB) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for !db.Ready() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
 func (r *Runtime) Close() error {
 	r.stopAgentWorker()
 	r.life.Lock()
@@ -298,7 +342,15 @@ func (r *Runtime) Close() error {
 		return nil
 	}
 	r.closed = true
-	return errors.Join(r.db.Close(), r.file.Close())
+	var browserErr error
+	if r.native != nil && r.native.browser != nil {
+		browserErr = r.native.browser.close()
+	}
+	dbErr := r.db.Close()
+	if r.file == nil {
+		return errors.Join(browserErr, dbErr)
+	}
+	return errors.Join(browserErr, dbErr, r.file.Close())
 }
 
 // Run stores the result before returning it. Repeating an identical request
@@ -1165,4 +1217,9 @@ func (r *Runtime) compatibleProfile(profile string) bool {
 		return r.native.compatibleProfile(profile)
 	}
 	return profile == r.profile
+}
+
+func (r *Runtime) isManaged() bool {
+	_, ok := r.db.(interface{ checkOwner(context.Context) error })
+	return ok
 }

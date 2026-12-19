@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/http/httptrace"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mrchypark/beesuh/auth"
@@ -32,13 +35,17 @@ const (
 // NativeOptions configures the in-process assistant. Credentials are never
 // persisted. Tool capabilities are operator configuration, never model input.
 type NativeOptions struct {
-	Provider                                   model.Config
-	Providers                                  map[string]model.Config
-	DefaultProvider                            string
-	Conductor                                  *conductor.Config
-	Conductors                                 map[string]conductor.Config
-	System, SkillsDir                          string
-	Memory                                     bool
+	Provider          model.Config
+	Providers         map[string]model.Config
+	DefaultProvider   string
+	Conductor         *conductor.Config
+	Conductors        map[string]conductor.Config
+	System, SkillsDir string
+	Memory            bool
+	// BrowserImage is an operator-trusted Lightpanda Docker image pinned by digest.
+	BrowserImage string
+	// BrowserCDP is a trusted, operator-managed Lightpanda WebSocket endpoint.
+	BrowserCDP                                 string
 	MaxTurns, MaxContextBytes, MaxOutputTokens int
 	TokenBudgetPolicy                          TokenBudgetPolicy
 }
@@ -56,6 +63,7 @@ type nativeEngine struct {
 	schemas        map[string]*jsonschema.Schema
 	skills         map[string]string
 	profile        string
+	browser        *statefulBrowser
 }
 
 var nativeMigration = rhiza.Migration{Version: 2, Name: "native-journal-and-memory", Statements: []rhiza.SQLStatement{
@@ -116,6 +124,13 @@ func newNativeConfigured(opts NativeOptions) (*nativeEngine, error) {
 		return nil, errors.New("beesuh: invalid native turn, context, output or system limits")
 	}
 	n := &nativeEngine{opts: opts, clients: map[string]*model.Client{}, bindings: map[string]string{}, stateBindings: map[string]string{}, legacyProfiles: map[string]bool{}, schemas: map[string]*jsonschema.Schema{}, skills: map[string]string{}, named: len(opts.Providers) > 0}
+	if opts.BrowserCDP != "" {
+		var err error
+		n.browser, err = newStatefulBrowser(opts.BrowserCDP)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if n.named && (opts.Provider.Model != "" || opts.Provider.BaseURL != "" || opts.Provider.Kind != "") {
 		return nil, errors.New("beesuh: select Provider or Providers, not both")
 	}
@@ -206,6 +221,12 @@ func newNativeConfigured(opts NativeOptions) (*nativeEngine, error) {
 	}
 	if n.opts.Conductor != nil {
 		n.profile = digest([]any{n.profile, n.opts.Conductor.Bindings, n.opts.Conductor.RequireScope})
+	}
+	if n.opts.BrowserImage != "" {
+		n.profile = digest([]any{n.profile, n.opts.BrowserImage})
+	}
+	if n.opts.BrowserCDP != "" {
+		n.profile = digest([]any{n.profile, n.opts.BrowserCDP})
 	}
 	for _, cfg := range n.opts.Providers {
 		if n.opts.Conductor != nil || len(n.opts.Conductors) != 0 {
@@ -414,7 +435,15 @@ func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string,
 		if b, _ := json.Marshal(msg); len(b) > 24<<10 {
 			return nil, errors.New("beesuh: encoded assistant message exceeds 24 KiB")
 		}
-		if err := r.appendJournal(ctx, req, "message", msg); err != nil {
+		journalMsg := msg
+		journalMsg.ToolCalls = append([]model.ToolCall(nil), msg.ToolCalls...)
+		for i := range journalMsg.ToolCalls {
+			if strings.HasPrefix(journalMsg.ToolCalls[i].Function.Name, "browser_") {
+				journalMsg.ProviderState = nil
+			}
+			journalMsg.ToolCalls[i] = browserJournalCall(journalMsg.ToolCalls[i])
+		}
+		if err := r.appendJournal(ctx, req, "message", journalMsg); err != nil {
 			return nil, errors.Join(ErrUncertain, err)
 		}
 		current = append(current, msg)
@@ -452,15 +481,30 @@ func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string,
 			if err := r.journalSpace(ctx, req, 3); err != nil {
 				return nil, err
 			}
+			minimum := model.Message{Role: "tool", ToolCallID: call.ID, Content: browserOutputOmitted}
+			if _, err := n.context(system, nil, append(append([]model.Message(nil), current...), minimum), req.Prompt.Schema); err != nil {
+				return nil, err
+			}
 			seenCalls[call.ID] = true
 			result, err := r.nativeTool(ctx, req, call)
-			if errors.Is(err, ErrUncertain) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrConnectionUnavailable) {
+			// A cancelled browser read must reach finishResult, not an attempted
+			// tool-message write using the already cancelled run context.
+			if r.isManaged() && errors.Is(err, context.Canceled) && strings.HasPrefix(call.Function.Name, "browser_") {
+				return nil, err
+			}
+			if errors.Is(err, ErrUncertain) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrConnectionUnavailable) || errors.Is(err, ErrBrowserCleanup) {
 				return nil, err
 			}
 			if err != nil {
 				result = toolFailureResult(err)
 			}
 			tm := model.Message{Role: "tool", ToolCallID: call.ID, Content: string(result)}
+			if strings.HasPrefix(call.Function.Name, "browser_") {
+				tm, err = n.fitBrowserResult(system, current, req.Prompt.Schema, tm)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if err := r.appendJournal(ctx, req, "message", tm); err != nil {
 				return nil, errors.Join(ErrUncertain, err)
 			}
@@ -468,6 +512,18 @@ func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string,
 		}
 	}
 	return nil, errors.New("beesuh: maximum model turns reached")
+}
+
+const browserOutputOmitted = `{"output_omitted":true,"reason":"context budget"}`
+
+func (n *nativeEngine) fitBrowserResult(system string, current []model.Message, schema json.RawMessage, tm model.Message) (model.Message, error) {
+	if _, err := n.context(system, nil, append(append([]model.Message(nil), current...), tm), schema); err != nil {
+		tm.Content = browserOutputOmitted
+		if _, err := n.context(system, nil, append(append([]model.Message(nil), current...), tm), schema); err != nil {
+			return model.Message{}, err
+		}
+	}
+	return tm, nil
 }
 
 func toolFailureResult(err error) json.RawMessage {
@@ -756,9 +812,39 @@ func (r *Runtime) Providers(ctx context.Context) ([]ProviderInfo, error) {
 	return out, nil
 }
 
+// A canceled dial is not a dispatched request. Trace the write, not just
+// entry to Complete: validation and credential resolution can fail locally.
+func traceDispatch(ctx context.Context, sent *atomic.Bool) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() { sent.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) },
+	})
+}
+
+func dispatchInterrupted(ctx context.Context, err error) bool {
+	var timeout net.Error
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &timeout) && timeout.Timeout())
+}
+
+// Only a durable CancelRun distinguishes a user cancellation from owner
+// shutdown. A failed lookup cannot authorize settling the running row.
+func (r *Runtime) interruptedDispatch(req Request, cause error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	requested, err := r.cancellationRequested(ctx, req.WorkspaceID, req.RequestID)
+	if err == nil && requested {
+		return context.Canceled // finishResult applies the cancellation tombstone.
+	}
+	return errors.Join(ErrUncertain, cause, err)
+}
+
 // completeModel serializes credential resolution and one external request with
 // revocation. Revocation waits for admitted calls; it cannot undo their effects.
 func (r *Runtime) completeModel(ctx context.Context, req Request, sessionID, stateBinding, remoteBinding string, in model.Request) (model.Response, string, error) {
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return model.Response{}, "", err
+	}
 	n := r.native
 	client := n.clients[n.selectedProvider(req.Provider)]
 	var activeConnection Connection
@@ -775,6 +861,9 @@ func (r *Runtime) completeModel(ctx context.Context, req Request, sessionID, sta
 		if c.Kind != "provider" || c.TargetID != req.Provider {
 			return model.Response{}, "", ErrForbidden
 		}
+		if err := r.CheckManagedOwner(ctx); err != nil {
+			return model.Response{}, "", err
+		}
 		credential, err := r.resolveCredential(ctx, c)
 		if err != nil {
 			return model.Response{}, "", err
@@ -789,6 +878,9 @@ func (r *Runtime) completeModel(ctx context.Context, req Request, sessionID, sta
 			// token lookup. The source owns upstream consent, CAS and revocation.
 			cfg.CodexAuth = func(tokenCtx context.Context, request model.CodexAuthRequest) (model.CodexAuthTokens, error) {
 				check := func() error {
+					if err := r.CheckManagedOwner(tokenCtx); err != nil {
+						return err
+					}
 					current, err := r.lookupConnection(tokenCtx, c.ID)
 					if err != nil {
 						return auth.ErrForbidden
@@ -833,7 +925,26 @@ func (r *Runtime) completeModel(ctx context.Context, req Request, sessionID, sta
 		in.Messages[i].ProviderID = ""
 	}
 	in.SessionID = "ses_" + digest([]string{sessionID, remoteBinding})[:32]
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return model.Response{}, "", err
+	}
+	var sent atomic.Bool
+	if r.isManaged() {
+		if err := ctx.Err(); err != nil {
+			return model.Response{}, "", err
+		}
+		switch n.opts.Providers[n.selectedProvider(req.Provider)].Kind {
+		case "codex-cli", "codex-app-server":
+			// Process providers do not expose an HTTP write boundary.
+			sent.Store(true)
+		default:
+			ctx = traceDispatch(ctx, &sent)
+		}
+	}
 	response, err := client.Complete(ctx, in)
+	if err != nil && sent.Load() && dispatchInterrupted(ctx, err) {
+		return model.Response{}, "", r.interruptedDispatch(req, err)
+	}
 	if err != nil && r.opts.RequireIdentity && (errors.Is(err, auth.ErrInvalidCredentials) || errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrRateLimited) || errors.Is(err, auth.ErrUnavailable)) {
 		err = r.connectionAuthError(ctx, activeConnection, err)
 	}

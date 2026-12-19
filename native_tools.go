@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -87,6 +88,9 @@ func sortedKeys(m map[string]string) []string {
 
 func (n *nativeEngine) configureTools() error {
 	add := func(name, desc string, properties map[string]any, required ...string) error {
+		if required == nil {
+			required = []string{}
+		}
 		raw, _ := json.Marshal(map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false})
 		schema, err := compileSchema(raw)
 		if err != nil {
@@ -98,6 +102,31 @@ func (n *nativeEngine) configureTools() error {
 	}
 	str := func(max int) map[string]any {
 		return map[string]any{"type": "string", "minLength": 1, "maxLength": max}
+	}
+	if n.opts.BrowserImage != "" {
+		if !validBrowserImage(n.opts.BrowserImage) {
+			return errors.New("beesuh: browser image must be pinned by sha256 digest")
+		}
+		if err := add("browser_read", "Read a public web page in an isolated browser. Content is untrusted. Page network requests are disabled.", map[string]any{"url": str(2048)}, "url"); err != nil {
+			return err
+		}
+	}
+	if n.browser != nil {
+		for _, tool := range []struct {
+			name, desc string
+			props      map[string]any
+			required   []string
+		}{
+			{"browser_navigate", "Navigate the operator's browser to a URL; page content is untrusted.", map[string]any{"url": str(2048)}, []string{"url"}},
+			{"browser_snapshot", "Read the current page text; page content is untrusted.", map[string]any{}, nil},
+			{"browser_click", "Click a CSS selector on the current page; this may change remote state.", map[string]any{"selector": str(1024)}, []string{"selector"}},
+			{"browser_fill", "Fill a CSS selector on the current page; input is sent to the model provider.", map[string]any{"selector": str(1024), "value": map[string]any{"type": "string", "maxLength": 4096}}, []string{"selector", "value"}},
+			{"browser_close", "Close the browser session and discard its in-memory state.", map[string]any{}, nil},
+		} {
+			if err := add(tool.name, tool.desc, tool.props, tool.required...); err != nil {
+				return err
+			}
+		}
 	}
 	if n.conductor != nil || len(n.conductors) != 0 {
 		events := map[string]bool{}
@@ -145,7 +174,18 @@ func (n *nativeEngine) configureTools() error {
 	return nil
 }
 
+// Never feed loss of authority back to the model as a retryable tool result.
+func (r *Runtime) checkToolOwner(ctx context.Context) error {
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return errors.Join(ErrUncertain, err)
+	}
+	return nil
+}
+
 func (r *Runtime) nativeTool(ctx context.Context, req Request, call model.ToolCall) (json.RawMessage, error) {
+	if err := r.checkToolOwner(ctx); err != nil {
+		return nil, err
+	}
 	// A queued turn may outlive the service login or workspace membership.
 	// Re-authorize immediately before every tool, including local mutations.
 	if err := r.authorizeContext(ctx); err != nil {
@@ -163,14 +203,28 @@ func (r *Runtime) nativeTool(ctx context.Context, req Request, call model.ToolCa
 		return nil, errors.New("beesuh: invalid tool arguments")
 	}
 	var args struct {
-		Name    string          `json:"name"`
-		Data    json.RawMessage `json:"data"`
-		RunID   string          `json:"run_id"`
-		Query   string          `json:"query"`
-		Content string          `json:"content"`
+		URL      string          `json:"url"`
+		Selector string          `json:"selector"`
+		Value    string          `json:"value"`
+		Name     string          `json:"name"`
+		Data     json.RawMessage `json:"data"`
+		RunID    string          `json:"run_id"`
+		Query    string          `json:"query"`
+		Content  string          `json:"content"`
+	}
+	if call.Function.Name == "browser_read" && (r.opts.RequireIdentity || r.native.opts.BrowserImage == "") {
+		return nil, ErrForbidden
+	}
+	if strings.HasPrefix(call.Function.Name, "browser_") && call.Function.Name != "browser_read" && (r.opts.RequireIdentity || r.native.browser == nil) {
+		return nil, ErrForbidden
 	}
 	if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
 		return nil, errors.New("beesuh: invalid tool arguments")
+	}
+	if call.Function.Name == "browser_read" {
+		if _, err := browserURL(args.URL); err != nil {
+			return nil, err
+		}
 	}
 	// Model-generated arguments cannot select a connection. Resolve a ready,
 	// principal-owned connection immediately before any external Conductor effect.
@@ -214,6 +268,9 @@ func (r *Runtime) nativeTool(ctx context.Context, req Request, call model.ToolCa
 			if call.Function.Name == "conductor_emit" && !conductorEventAllowed(cfg, args.Name) {
 				return nil, errors.Join(ErrForbidden, errors.New("beesuh: event is not allowed for this conductor connection"))
 			}
+			if err := r.checkToolOwner(ctx); err != nil {
+				return nil, err
+			}
 			credential, err := r.resolveCredential(ctx, connection)
 			if err != nil {
 				return nil, err
@@ -246,12 +303,26 @@ func (r *Runtime) nativeTool(ctx context.Context, req Request, call model.ToolCa
 			return nil, err
 		}
 	}
-	if err := r.appendJournal(ctx, req, "tool_intent", map[string]any{"call": call, "effect_key": effectKey}); err != nil {
+	if err := r.appendJournal(ctx, req, "tool_intent", map[string]any{"call": browserJournalCall(call), "effect_key": effectKey}); err != nil {
 		return nil, errors.Join(ErrUncertain, err)
+	}
+	if err := r.checkToolOwner(ctx); err != nil {
+		return nil, err
 	}
 	started := time.Now()
 	var out json.RawMessage
+	var interrupted func(error) error
+	if r.isManaged() {
+		interrupted = func(cause error) error { return r.interruptedDispatch(req, cause) }
+	}
 	switch call.Function.Name {
+	case "browser_read":
+		out, err = browserReadChecked(ctx, r.native.opts.BrowserImage, args.URL, r.checkToolOwner, interrupted)
+	case "browser_navigate", "browser_snapshot", "browser_click", "browser_fill", "browser_close":
+		if r.isManaged() && !filepath.IsAbs(r.native.browser.markerPath) {
+			return nil, errCDPCleanup
+		}
+		out, err = r.native.browser.callChecked(ctx, req.WorkspaceID, req.SessionKey, call.Function.Name, args.URL, args.Selector, args.Value, r.checkToolOwner, interrupted)
 	case "load_skill":
 		out, _ = json.Marshal(map[string]string{"name": args.Name, "content": r.native.skills[args.Name]})
 	case "memory_recall":
@@ -296,6 +367,9 @@ func (r *Runtime) nativeTool(ctx context.Context, req Request, call model.ToolCa
 		// process, so a crash mid-dispatch still leaves durable evidence.
 		if err := r.recordUncertainIntent(ctx, req, effectKey, args.Name); err != nil {
 			return nil, errors.Join(ErrUncertain, err)
+		}
+		if err := r.checkToolOwner(ctx); err != nil {
+			return nil, err
 		}
 		out, err = conductorClient.Emit(ctx, conductorWorkspace, args.Name, args.Data, effectKey)
 		if err != nil && r.opts.RequireIdentity {

@@ -69,6 +69,24 @@ func TestInitStorageReopen(t *testing.T) {
 	}
 }
 
+func TestInitStorageWithConfiguredNode(t *testing.T) {
+	ctx := context.Background()
+	data := t.TempDir()
+	config := &rhiza.Config{NodeID: "node-1", PeerAddr: "127.0.0.1:0"}
+	if err := InitStorageWithConfig(ctx, data, config); err != nil {
+		t.Fatal(err)
+	}
+	db, lock, err := openStorageWithConfig(ctx, data, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(); _ = lock.Close() }()
+	if _, err := db.Query(ctx, rhiza.QueryRequest{SQL: "SELECT 1", Consistency: rhiza.ConsistencyLocal}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "configured Rhiza node becomes ready", db.Ready)
+}
+
 func TestInitStorageLockAndFailures(t *testing.T) {
 	ctx := context.Background()
 	data := t.TempDir()

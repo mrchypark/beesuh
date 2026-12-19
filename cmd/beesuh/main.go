@@ -23,6 +23,8 @@ import (
 	"github.com/mrchypark/beesuh/httpapi"
 	"github.com/mrchypark/beesuh/model"
 	"github.com/mrchypark/beesuh/opencode"
+	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
 )
 
 func main() {
@@ -46,6 +48,7 @@ func run() (err error) {
 		openCodeURL         = flag.String("opencode-url", "http://127.0.0.1:4096", "OpenCode server URL")
 		directory           = flag.String("directory", cwd, "absolute OpenCode working directory")
 		dataDir             = flag.String("data-dir", ".beesuh", "Rhiza data directory")
+		rhizaEnv            = flag.Bool("rhiza-env", false, "load Rhiza cluster and object-store settings from RHIZA_* environment variables")
 		storageInit         = flag.Bool("storage-init", false, "initialize and validate retained local Rhiza storage without starting services; main uses the same -data-dir")
 		backendID           = flag.String("backend-id", "local", "OpenCode backend identity")
 		session             = flag.String("session", "", "required logical session key")
@@ -73,23 +76,131 @@ func run() (err error) {
 		system              = flag.String("system", "", "native system prompt")
 		skillsDir           = flag.String("skills-dir", "", "native skills directory")
 		memory              = flag.Bool("memory", false, "enable native durable memory")
+		browserImage        = flag.String("browser-image", "", "enable operator-only browser with a trusted Lightpanda image pinned by digest")
+		browserCDP          = flag.String("browser-cdp", "", "operator-only trusted Lightpanda WebSocket endpoint")
 		maxTurns            = flag.Int("max-turns", 12, "native maximum model/tool turns")
 		maxContext          = flag.Int("max-context-bytes", 65536, "native maximum saved context bytes")
 		maxOutput           = flag.Int("max-output-tokens", 2048, "native maximum completion tokens")
 		tokenBudget         = flag.String("token-budget-policy", string(beesuh.TokenBudgetStrict), "native token budget policy: strict, advisory, or unlimited")
 		interactive         = flag.Bool("interactive", false, "read direct chat messages, one line at a time")
-		listen              = flag.String("listen", "", "serve authenticated chat HTTP; requires -service-config, -backend native and -providers")
+		listen              = flag.String("listen", "", "HTTP listen address; direct chat requires -service-config, -backend native and -providers")
+		managedWorker       = flag.Bool("managed-worker", false, "serve managed inbox and native chat. POST /managed/activate with owner and epoch after handoff. Before non-genesis handoff, POST /managed/drain on old worker or verify termination, reconcile inflight effects, then send X-Beesuh-Handoff: drained-and-reconciled on /managed/submit")
+		managedPassive      = flag.Bool("managed-passive", false, "run the operator-managed Rhiza host with probes only; business is disabled")
+		managedInbox        = flag.Bool("managed-inbox", false, "run fenced inbox admission without job execution (default with Rhiza managed identity)")
+		managedTokenFile    = flag.String("managed-token-file", "", "private bearer token for managed operator routes and, without service configuration, worker chat")
 		serviceFile         = flag.String("service-config", "", "OAuth2/OIDC service configuration file")
 		writeTimeout        = flag.Duration("write-timeout", 0, "maximum HTTP response duration; 0 derives it from -timeout plus the handler write budget")
 	)
+	flag.StringVar(serviceFile, "service", "", "managed worker OAuth2/OIDC service configuration file")
 	flag.Parse()
+	if explicitFlag("service") && (!*managedWorker || explicitFlag("service-config")) {
+		return errors.New("-service requires -managed-worker and cannot be combined with -service-config")
+	}
+	if *managedWorker && (explicitFlag("service") || explicitFlag("service-config")) && strings.TrimSpace(*serviceFile) == "" {
+		return errors.New("managed service requires a configuration file")
+	}
+	mode, modeSet := os.LookupEnv("RHIZA_APP_MODE")
+	injected := mode == "managed"
+	for _, name := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "RHIZA_GENERATION_GUARD"} {
+		if _, set := os.LookupEnv(name); set {
+			injected = true
+		}
+	}
+	if _, set := os.LookupEnv("RHIZA_PVC_CONFIG"); set {
+		return errors.New("beesuh: RHIZA_PVC_CONFIG conflicts with managed or local storage")
+	}
+	if modeSet && mode != "managed" && (mode != "direct" || injected) {
+		return errors.New("beesuh: invalid or conflicting RHIZA_APP_MODE")
+	}
+	if *managedWorker {
+		if *managedPassive || (explicitFlag("managed-inbox") && !*managedInbox) || *backend != "native" {
+			return errors.New("-managed-worker requires native backend and managed inbox, not passive mode")
+		}
+		*managedInbox = true
+	}
+	if injected && !*managedPassive && !*managedInbox {
+		disabled := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "managed-inbox" {
+				disabled = true
+			}
+		})
+		if disabled {
+			return errors.New("managed identity cannot disable inbox without -managed-passive")
+		}
+		*managedInbox = true
+	}
+	if *managedPassive || *managedInbox {
+		if *managedPassive && *managedInbox {
+			return errors.New("-managed-passive and -managed-inbox are mutually exclusive")
+		}
+		if flag.NArg() != 0 || strings.TrimSpace(*listen) == "" {
+			return errors.New("managed startup requires -listen and no positional arguments")
+		}
+		var incompatible string
+		flag.Visit(func(f *flag.Flag) {
+			if *managedWorker && workerFlag(f.Name) {
+				return
+			}
+			if f.Name != "managed-passive" && f.Name != "managed-inbox" && f.Name != "managed-token-file" && f.Name != "listen" && incompatible == "" {
+				incompatible = f.Name
+			}
+		})
+		if incompatible != "" {
+			return fmt.Errorf("managed startup cannot be combined with -%s", incompatible)
+		}
+		if *managedPassive && *managedTokenFile != "" {
+			return errors.New("-managed-token-file requires -managed-inbox")
+		}
+		if *managedInbox && *managedTokenFile == "" {
+			return errors.New("-managed-inbox requires -managed-token-file")
+		}
+		config, configErr := managedruntime.AppConfigFromEnvironment()
+		if configErr != nil {
+			return fmt.Errorf("managed startup requires a valid managed Rhiza environment: %w", configErr)
+		}
+		if !injected || config != nil {
+			return errors.New("managed startup requires a valid managed Rhiza environment")
+		}
+		if !*managedWorker {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return serveManaged(ctx, *listen, *managedInbox, *managedTokenFile, nil)
+		}
+	}
+	if *managedTokenFile != "" && !*managedWorker {
+		return errors.New("-managed-token-file requires -managed-inbox")
+	}
+	var storage *rhiza.Config
+	if modeSet && !*managedWorker {
+		storage, err = managedruntime.AppConfigFromEnvironment()
+		if err != nil {
+			return fmt.Errorf("invalid Rhiza direct environment: %w", err)
+		}
+		if configured, set := os.LookupEnv("RHIZA_DATA_DIR"); set {
+			requested, err := filepath.Abs(configured)
+			if err != nil || strings.TrimSpace(configured) == "" {
+				return errors.New("beesuh: invalid RHIZA_DATA_DIR")
+			}
+			expected, err := filepath.Abs(filepath.Join(*dataDir, "rhiza"))
+			if err != nil || requested != expected {
+				return errors.New("beesuh: RHIZA_DATA_DIR must match -data-dir/rhiza")
+			}
+		}
+	} else if *rhizaEnv {
+		cfg, err := rhiza.ConfigFromEnv()
+		if err != nil {
+			return fmt.Errorf("invalid Rhiza environment: %w", err)
+		}
+		storage = &cfg
+	}
 	if *storageInit {
 		if flag.NArg() != 0 {
 			return errors.New("unexpected positional arguments")
 		}
 		var incompatible string
 		flag.Visit(func(f *flag.Flag) {
-			if f.Name != "storage-init" && f.Name != "data-dir" && incompatible == "" {
+			if f.Name != "storage-init" && f.Name != "data-dir" && f.Name != "rhiza-env" && incompatible == "" {
 				incompatible = f.Name
 			}
 		})
@@ -98,13 +209,16 @@ func run() (err error) {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return beesuh.InitStorage(ctx, *dataDir)
+		return beesuh.InitStorageWithConfig(ctx, *dataDir, storage)
 	}
-	if *listen != "" && (strings.TrimSpace(*serviceFile) == "" || *backend != "native" || strings.TrimSpace(*providersFile) == "") {
+	if *listen != "" && !*managedWorker && (strings.TrimSpace(*serviceFile) == "" || *backend != "native" || strings.TrimSpace(*providersFile) == "") {
 		return errors.New("-listen requires -service-config, -backend native and -providers")
 	}
 	if *listen != "" && *conductorTools {
 		return errors.New("-listen forbids operator Conductor configuration")
+	}
+	if (*browserImage != "" || *browserCDP != "") && ((*listen != "" && !*managedWorker) || *serviceFile != "" || *backend != "native") {
+		return errors.New("browser options require operator native mode")
 	}
 	if *serviceFile != "" && (*listen == "" || *backend != "native" || *providersFile == "") {
 		return errors.New("-service-config requires -listen, -backend native and -providers")
@@ -114,6 +228,7 @@ func run() (err error) {
 	}
 	options := beesuh.Options{
 		DataDir:       *dataDir,
+		Storage:       storage,
 		BackendID:     *backendID,
 		MaxConcurrent: *maxConcurrent,
 		MaxWaiting:    *maxWaiting,
@@ -168,6 +283,8 @@ func run() (err error) {
 			}
 			native.Conductor = &conductor.Config{Bindings: bindings, BaseURL: os.Getenv("CONDUCTOR_URL"), Token: os.Getenv("CONDUCTOR_TOKEN"), AllowedEvents: split(os.Getenv("CONDUCTOR_ALLOWED_EVENTS"))}
 		}
+		native.BrowserImage = *browserImage
+		native.BrowserCDP = *browserCDP
 		options.Native = native
 	case "opencode":
 		if strings.TrimSpace(*providersFile) != "" || strings.TrimSpace(*providerID) != "" {
@@ -211,6 +328,16 @@ func run() (err error) {
 			return err
 		}
 	}
+	write := *writeTimeout
+	if write <= 0 {
+		write = *timeout + 2*httpapi.WriteBudget
+	}
+	if *managedWorker {
+		if *browserCDP != "" && !filepath.IsAbs(*dataDir) {
+			return errors.New("managed CDP requires an absolute persistent -data-dir")
+		}
+		return serveManaged(ctx, *listen, true, *managedTokenFile, &workerConfig{options, service, write})
+	}
 	runtime, err := beesuh.Open(ctx, options)
 	if err != nil {
 		return err
@@ -232,10 +359,6 @@ func run() (err error) {
 		// The write budget must cover the full request plus the handler's bounded
 		// response write. A client that stops reading is cut off; it can refetch the
 		// durable result with a new request.
-		write := *writeTimeout
-		if write <= 0 {
-			write = *timeout + 2*httpapi.WriteBudget
-		}
 		server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: write, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 		finished := make(chan error, 1)
 		go func() { finished <- server.Serve(listener) }()

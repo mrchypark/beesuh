@@ -1,0 +1,31 @@
+{
+  "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
+  "InitImage": "ghcr.io/mrchypark/rhiza-operator@sha256:99059fcc9975eeab09e4ff2daa7e7328abd9af3ebc78633cc9b2244cfe9963ce",
+  "PeerPort": 9090,
+  "EvidenceFormat": "rhiza-managed-request-append-only/v1",
+  "ProfileSecretName": "runtime",
+  "Storage": {
+    "enable_reconfiguration": true,
+    "admin_token": "REPLACE_WITH_PRIVATE_RANDOM_ADMIN_TOKEN",
+    "objstore_provider": "s3",
+    "objstore_endpoint": "REPLACE_WITH_YOUR_S3_HOST_AND_OPTIONAL_PORT",
+    "objstore_bucket": "REPLACE_WITH_YOUR_EXISTING_BUCKET",
+    "objstore_prefix": "REPLACE_WITH_FRESH_PREFIX",
+    "objstore_region": "REPLACE_WITH_YOUR_REGION",
+    "objstore_access_key": "REPLACE_WITH_YOUR_ACCESS_KEY",
+    "objstore_secret_key": "REPLACE_WITH_YOUR_SECRET_KEY",
+    "objstore_durability": "before-ack"
+  },
+  "EmbeddedRuntime": true,
+  "GuardOnly": {
+    "Version": "before-ack-guard-v1",
+    "Policy": {
+      "failureGraceSeconds": 300,
+      "cooldownSeconds": 3600,
+      "maxRecoveriesPerDay": 1,
+      "allowDataLoss": false
+    },
+    "WriterImage": "REPLACE_WITH_BEESUH_IMAGE_BY_DIGEST",
+    "Service": "beesuh-guard"
+  }
+}

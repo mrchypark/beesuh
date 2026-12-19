@@ -19,7 +19,7 @@ Beesuh는 모델 API를 직접 호출하고 대화와 실행 기록을 로컬에
 
 ## 빠르게 시작하기
 
-소스에서 실행하려면 **Go 1.27.4 이상**, Git, 사용할 모델의 API 주소와 모델 ID가
+소스에서 실행하려면 **Go 1.27.5 이상**, Git, 사용할 모델의 API 주소와 모델 ID가
 필요합니다. 메모·스킬 도구를 사용하려면 모델이 tool calling도 지원해야 합니다.
 
 ```sh
@@ -45,21 +45,38 @@ go run ./cmd/beesuh \
 
 ### 기존 Rhiza 데이터의 업그레이드
 
-Beesuh는 [Rhiza v0.27.5](https://github.com/mrchypark/rhiza/releases/tag/v0.27.5)
-(커밋 `97bd7314ed8aa22581d848d46ae96a5f12743575`)으로 버전을 고정합니다.
-CI는 v0.23.3에서 실행·대화 데이터를 만든 프로세스를 SIGKILL로 종료한 뒤,
-v0.27.5로 같은 데이터 디렉터리를 열어 결과를 재사용하고 대화를 이어갈 수
-있는지 검사합니다. 후보 커밋의 검사 결과는 해당 PR에서 확인하세요.
+현재 [go.mod](go.mod)는 Rhiza v0.40.0을 사용합니다. [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)에서
+로컬 복구와 운영 제약을 확인하세요. 같은 Beesuh 소스로 v0.38.0 데이터를 만든 뒤
+SIGKILL하고 v0.40.0에서 다시 여는 로컬 검사는 통과했습니다. 다만 v0.40.0의 압축·
+inline archive tail은 새 클러스터용 선택 기능이며 이전 리더가 열 수 없습니다.
+기존 데이터와 바이너리를 보존하고, 기존 클러스터에는 새 저장 형식을 임의로 켜지 마세요.
+관리형 예제는 자동 복구를 끈 상태입니다. [Embedded GuardOnly 수동 시험](deploy/kubernetes/README.md#embedded-guardonly-disposable-manual-drill)은
+원본 세대를 영구 봉인하므로 별도 폐기용 환경에서만 수행하세요. Pod 교체나 연속 재해 복구와는 다릅니다.
+
+**과거 검증:** 같은 Beesuh 소스를 각각 Rhiza v0.30.3과 v0.37.0으로 빌드해
+v0.30.3→v0.37.0, v0.38.0→v0.40.0 로컬 복구를 확인했습니다. 이는 체크포인트나
+HA 업그레이드 검증이 아닙니다. v0.37.0→v0.38.0 WAL은 직접 열리지 않으므로
+그 이전 데이터는 자동 변환 없이 논리적 내보내기·가져오기가 필요합니다.
 이전 데이터와 바이너리를 보존하고 복사본으로 검증하세요. 다운그레이드는
 검사 범위에 포함되지 않습니다.
-자세한 범위와 근거는 [v0.27.5 평가](docs/rhiza-0.27.5-assessment.md)를 참고하세요.
+Rhiza v0.28.0부터 포함된 LatticeDB Go v0.17.0은 Graph 카탈로그 저장 형식을
+변경합니다. 새 SDK가 쓴 데이터는 구 SDK가 거부하며, 혼합 버전 HA와 롤링
+업그레이드는 지원되지 않습니다. 업그레이드 전에 쓰기를 중지하고 기존 데이터와
+이전 바이너리를 보존하세요.
+
+대화형 CLI와 일반 HTTP API는 단일 프로세스의 로컬 저장소를 사용하세요.
+`-rhiza-env`나 Go의 `beesuh.Options.Storage`를 설정해도 여러 프로세스가
+대화 작업을 안전하게 나눠 처리할 수 있는 것은 아닙니다.
+관리형 배포는 [공식 Rhiza Operator 배포 안내](deploy/kubernetes/rhiza/)를 참고하세요.
+
 다음은 더 오래된 저장 형식에 관한 별도 주의사항입니다.
 v0.21.1 문서가 설명하는 v0.21 계약에서는 모든 Local 아카이브
 형식(파일시스템, S3, GCS, Azure)을 변경하며, 자동 마이그레이션이나 기존 아카이브를
 그대로 채택하는 기능을 제공하지 않습니다. v0.21.1 자체가 새 형식 변경을 도입한다는 뜻은 아닙니다. Local 아카이브를 설정한다면 아카이브
 위치도 새로 지정하세요. 기존 데이터와 아카이브는 보존하세요.
 Beesuh는 LocalArchive를 명시하지 않고 임베디드 기본 설정을 사용합니다.
-이번 검증은 원격 아카이브, 전체 로컬 볼륨 손실 복구나 HA를 검증한 것이 아닙니다.
+과거 로컬 복구 검증은 원격 아카이브나 전체 로컬 볼륨 손실 복구를 다루지 않습니다.
+[HA 운영 안내](docs/ha-operations.md)에서 과거 direct 테스트와 관리형 검증 범위를 구분합니다.
 
 **Rhiza v0.18.0으로 만든 데이터 디렉터리는 v0.20.0에서 다시 열 수 없습니다.**
 SQL 실행 정책이 4에서 7로 바뀌어 기존 SQLite 상태, WAL 기록과 체크포인트가
@@ -90,7 +107,7 @@ go run ./cmd/beesuh \
 
 독립 HTTP 서버는 외부 인증 서비스의 OAuth2 introspection과 OIDC UserInfo로
 사용자를 검증하고, 사용자가 Goauthy에서 승인한 연결로 모델을 실행합니다.
-`-listen`에는 `-service-config`와 `-providers`가 필요하며 backend는 `native`여야 합니다.
+일반 사용자용 HTTP 서비스에서 `-listen`에는 `-service-config`와 `-providers`가 필요하며 backend는 `native`여야 합니다.
 서비스 설정과 자격증명이 없는 provider 설정은
 [OAuth2/OIDC 서비스 설정](docs/http-service-adapter.md)을 참고하세요.
 The linked guide also distinguishes Beesuh's local Goauthy delivery and injected
@@ -197,7 +214,34 @@ docker run --rm --platform linux/amd64 \
 모델·provider·인증 설정이나 HTTP listener가 필요하지 않습니다.
 보존된 데이터의 로컬 초기화·재열기 검증용이며, 로컬 WAL 복구가 일어날 수 있습니다.
 Local 아카이브 복구 기능을 추가하거나 볼륨 손실을 복구하는 명령은 아닙니다.
-Kubernetes의 동일 이미지·PVC init 구성은 [배포 안내](deploy/kubernetes/README.md)를 따르세요.
+## Kubernetes 배포
+
+관리형 배포는 [공식 Rhiza Operator와 Beesuh 통합 런타임](deploy/kubernetes/rhiza/)을
+사용합니다. 각 Beesuh Pod 안에서 Rhiza voter가 실행되므로 별도 DB 사이드카는 필요 없습니다.
+
+- `-managed-passive`는 런타임 상태만 확인하는 모드입니다.
+- `-managed-inbox`는 신뢰할 수 있는 운영자가 작업을 접수하고 접수 결과를 확인하는
+  모드입니다. **접수 성공은 실행 완료가 아닙니다.** 일반 대화 API를 제공하지 않으며
+  모델이나 도구를 호출하지 않습니다. 제출 전에 원본 클러스터 UID와 요청 원문을 영구 보관하세요.
+  같은 클러스터에서 응답을 잃었다면 `POST /managed/recover`로 영수증을 확인하세요.
+  복구 후 CR UID가 바뀌었다면 [`POST /managed/verify-restored`](docs/ha-operations.md#verify-restored)로
+  복원된 기록만 대조하세요. 이 조회는 영수증을 발급하거나 재제출을 허용하지 않습니다.
+- `-managed-worker`는 inbox 기능에 `beesuh.OpenManaged` 기반 native 대화와
+  모델 호출, 선택적 브라우저 도구, 비동기 에이전트 작업을 추가합니다.
+  **inbox에 접수한 메시지를 자동 실행하지는 않습니다.** 운영자가 한 Pod에
+  [소유권을 넘기고 업무를 활성화](docs/ha-operations.md)해야 합니다.
+  최초 설정 이후 worker 인계 시에는 이전 업무 종료와 외부 호출 결과를 확인한 뒤
+  `POST /managed/submit`에 `X-Beesuh-Handoff: drained-and-reconciled`를 한 번만 넣으세요.
+  voter가 준비되어도 자동 승계나 외부 호출의 중복 방지가 보장되지는 않습니다.
+
+worker의 기본 설정에서는 운영자 토큰으로 `/v1/chat`을 호출합니다. 접수한 작업은
+`POST /managed/dispatch`로 명시적으로 실행을 요청합니다. 일반 사용자에게
+대화를 제공하려면 [관리형 worker 설정](deploy/kubernetes/README.md#native-worker-deployment)에
+`-service-config`와 `-providers`를 지정하세요. 이때 `/v1/*`는 사용자 인증을
+거치며 브라우저 도구와 inbox dispatch는 사용할 수 없습니다.
+
+[로컬 단일 노드 구성](deploy/kubernetes/README.md#local-single-node-profile)은
+복제본을 늘려도 관리형 클러스터가 되지 않습니다.
 
 v0.4.0 릴리스용으로 준비한 Kubernetes 구성은 init과 메인에
 `ghcr.io/mrchypark/beesuh:v0.4.0`을 지정합니다.
@@ -294,6 +338,68 @@ CLI의 내장 도구는 비활성화하고, Beesuh가 도구 호출을 검증·�
 - `-memory`: 대화별 메모를 최대 64개 저장합니다. 모델에는 사용자가 명시적으로 요청할 때만 저장하도록 지시합니다.
 - `-skills-dir`: 운영자가 설치한 일반 `name.md` 파일을 최대 32개, 파일당 8 KiB까지 읽습니다. 스킬 내용이 실행 권한을 부여하지는 않습니다.
 
+The native operator can opt into `browser_read` with `-browser-image` set to a
+locally available, trusted Lightpanda image pinned by digest, for example
+`lightpanda/browser@sha256:<64-hex-digest>`. The Docker daemon and image are
+part of the operator's trust boundary. Service identity mode and `-listen`
+reject this option; do not expose an operator runtime to untrusted users.
+
+Each call fetches HTML over unauthenticated HTTP(S), with DNS checked and pinned
+at each dial. Up to five redirects are validated in the same way; HTTPS
+downgrades, nonstandard ports, URL credentials and fragments are rejected.
+Only public IPv4 is supported. Up to 32 KiB of HTML is rendered as a `data:`
+URL in a fresh network-disabled container. Relative URLs have no original page
+base, and scripts, stylesheets, images and other subresources cannot reach the
+network. Pages that depend on these resources may render incompletely.
+
+Requests, including GETs, can have remote side effects. Public addresses routed
+internally by the host must be blocked by the operator's network policy. Tool
+call arguments are redacted from the journal, but prompts, assistant text and
+rendered page content are retained and could themselves contain secrets. Do
+not use this tool for secrets. The active turn retains the original tool call
+and opaque provider state in memory and sends them back to the same provider.
+Persisted browser calls omit that state and redact their arguments, so providers
+that require them may reject a later turn restored from history. Image pulls are never automatic. The trusted
+image must provide `/usr/bin/timeout` and `/bin/lightpanda`; the container has
+a 30-second process deadline and automatic removal. Cleanup failures stop the
+run and are logged with the container name.
+
+For interactive browsing, an operator can configure
+`-browser-cdp ws://127.0.0.1:9222/` for a dedicated Lightpanda CDP server.
+Start it with Lightpanda's default Origin rejection, for example
+`lightpanda serve --host 127.0.0.1 --port 9222`.
+The native tools `browser_navigate`, `browser_snapshot`, `browser_click`,
+`browser_fill`, and `browser_close` reuse one live browser context across calls.
+The endpoint is bound to the first conversation for the runtime's lifetime;
+other conversations are denied even after close. Run a fresh dedicated endpoint
+for each runtime, do not share it with other clients, and protect access to the
+unauthenticated CDP server. Service identity mode and `-listen` reject it.
+An isolated single-user Kubernetes example (not the Rhiza Operator) is in the
+[deployment guide](deploy/kubernetes/operator/README.md).
+
+This interactive endpoint has a different network boundary from `browser_read`:
+Lightpanda itself loads JavaScript, subresources, redirects, and other network
+requests. Beesuh does not filter or validate those requests. The operator must
+enforce the server's egress policy, including restrictions on private and local
+destinations, DNS, and other protocols. Browsing and clicking can change remote
+state; interrupted actions have an uncertain outcome and must not be blindly
+repeated. Browser context, cookies and login survive calls only while the live
+session remains connected; close, disconnect or restart can require login
+again. This does not provide durable browser-profile persistence. If Beesuh
+cannot verify context disposal, it refuses further use of that endpoint; the
+operator must stop the dedicated Lightpanda server before starting a fresh one.
+An active context creates `browser-cdp-active` in the Beesuh data directory
+before CDP context creation. The marker remains after a crash or unverified
+cleanup and blocks browser reconnection, including after a Beesuh restart.
+To recover, stop Beesuh and the dedicated Lightpanda server, ensure the server
+is no longer running, remove that marker, then start a fresh server and Beesuh.
+Do not remove the marker while the old server may still hold a session.
+
+Browser tool arguments are omitted from journal records, but input values pass
+through the model provider and may appear in prompts, page content or output,
+which are retained. Do not enter credentials unless the operator accepts those
+exposures. Page text is untrusted and may be stored in conversation history.
+
 `memory_forget`은 활성 메모만 삭제합니다. 과거 대화 기록과 완료한 실행에는 내용이
 남을 수 있으므로 전체 데이터 삭제 기능으로 사용해서는 안 됩니다.
 
@@ -339,7 +445,8 @@ journal 조회는 지원하지 않으며, 기존 session을 native로 자동 이
 
 ## 문서
 
-- [Kubernetes 단일 노드 배포](deploy/kubernetes/README.md)
+- [Kubernetes 관리형 배포: Rhiza Operator](deploy/kubernetes/rhiza/)
+- [Kubernetes 배포 방식 비교와 로컬 단일 노드 구성](deploy/kubernetes/README.md)
 - [모델 provider 설정](docs/providers.md): registry 형식, 프로토콜, 계정 선택
 - [사용자별 연결 관리](docs/connections-design.md): 인증된 서비스에 런타임 내장
 - [Codex 프로파일](docs/codex-profiles.md): 계정 격리와 실험적 인증 어댑터

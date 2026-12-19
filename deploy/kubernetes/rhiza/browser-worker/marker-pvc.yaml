@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: beesuh-browser-marker
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Filesystem
+  storageClassName: replace-with-rwx-class
+  resources:
+    requests: {storage: 1Gi}

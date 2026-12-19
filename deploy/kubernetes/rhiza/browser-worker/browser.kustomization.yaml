@@ -1,0 +1,57 @@
+# Stage as kustomization.yaml beside a copy of ../worker.yaml (see README).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [worker.yaml]
+patches:
+  - target:
+      group: rhiza.mrchypark.dev
+      version: v1alpha2
+      kind: RhizaCluster
+      name: beesuh
+    patch: |-
+      - op: test
+        path: /spec/workload/podTemplate/spec/containers/0/name
+        value: beesuh
+      - op: replace
+        path: /spec/workload/podTemplate/spec/containers/0/image
+        value: registry.example.invalid/beesuh-browser:replace-me
+      - op: add
+        path: /spec/workload/podTemplate/spec/terminationGracePeriodSeconds
+        value: 120
+      - op: add
+        path: /spec/workload/podTemplate/spec/securityContext
+        value:
+          fsGroup: 10001
+          fsGroupChangePolicy: OnRootMismatch
+      - op: add
+        path: /spec/workload/podTemplate/spec/containers/0/securityContext
+        value:
+          runAsNonRoot: true
+          runAsUser: 10001
+          runAsGroup: 10001
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+          seccompProfile: {type: RuntimeDefault}
+      - op: add
+        path: /spec/workload/podTemplate/spec/containers/0/env/-
+        value:
+          name: BROWSER_PROXY_URL
+          valueFrom:
+            configMapKeyRef: {name: browser-egress, key: browser-proxy-url}
+      - op: add
+        path: /spec/workload/podTemplate/spec/containers/0/volumeMounts/-
+        value: {name: browser-marker, mountPath: /browser-marker}
+      - op: add
+        path: /spec/workload/podTemplate/spec/containers/0/volumeMounts/-
+        value: {name: browser-tmp, mountPath: /tmp}
+      - op: add
+        path: /spec/workload/podTemplate/spec/volumes/-
+        value:
+          name: browser-marker
+          persistentVolumeClaim: {claimName: beesuh-browser-marker}
+      - op: add
+        path: /spec/workload/podTemplate/spec/volumes/-
+        value:
+          name: browser-tmp
+          emptyDir: {sizeLimit: 96Mi}

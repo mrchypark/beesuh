@@ -1,15 +1,32 @@
 # 단일 노드 운영
 
+**v0.38.0 → v0.40.0:** 보존된 로컬 데이터 재열기·복구 검사는 통과했습니다.
+**v0.37.0 → v0.38.0:** 기존 WAL을 새 버전으로 직접 열 수 없습니다.
+기존 바이너리와 원본을 보존하고 논리적 내보내기 및 새 DataDir로의 가져오기를
+별도로 검증하세요. 이 변경에는 자동 데이터 변환기가 포함되지 않습니다.
+
+현재 소스는 Rhiza v0.40.0을 사용합니다. 아래 v0.30.3 기반 검증은 과거
+결과이며 현 버전의 업그레이드 검증이 아닙니다. [현재 평가](rhiza-0.40.0-assessment.md)를 확인하세요.
+
 이 문서는 Beesuh의 Rhiza 임베디드 런타임을 단일 프로세스로 운영하는 방법을 설명합니다.
-로컬 CLI, Docker, Kubernetes의 영속 볼륨 운영을 다룹니다. 다중 writer와 HA 운영은 이 문서의 범위에 포함하지 않습니다.
+로컬 CLI, Docker, Kubernetes의 영속 볼륨 운영을 다룹니다. HA는 `-rhiza-env`와
+Rhiza의 다중 voter/object-store 설정으로 사용할 수 있으며, 아래 단일 노드
+경로는 HA 구성과 구분합니다.
 
 ## 런타임과 저장 경로
 
-현재 소스는 Rhiza v0.27.5(커밋 `97bd7314ed8aa22581d848d46ae96a5f12743575`)을 사용합니다. Beesuh가 `rhiza.Open`을 호출하며,
+Beesuh는 Rhiza v0.40.0의 `rhiza.Open`을 호출하며,
 `NodeID`는 `beesuh`, `PeerAddr`는 `127.0.0.1:0`입니다. 피어 주소는 루프백의
 임시 포트이며 외부 서비스 주소로 사용하지 않습니다. `LocalArchive`와 `ObjStore`는
 설정하지 않습니다. 기본 `Local:false`는 단일 멤버 임베디드 voter 구성이며,
 LocalArchive 모드나 원격 아카이브 복구를 뜻하지 않습니다.
+
+HA를 사용할 때는 `-rhiza-env`로 `RHIZA_*` 설정을 읽거나 Go 호스트에서
+`Options.Storage`를 전달합니다. 각 노드는 별도 DataDir와 고유 `NodeID`,
+`PeerAddr`, `PeerToken`을 가져야 하며, 3–64개 voter와 공유 S3-compatible,
+GCS 또는 Azure Blob 저장소가 필요합니다. `before-ack` durability와 고유 peer
+identity를 사용하세요. 하나의 Beesuh 데이터 루트를 여러 프로세스가 공유하지
+말고, Kubernetes에서는 Pod별 PVC 또는 관리형 HA의 `emptyDir` 계약을 따르세요.
 
 | 실행 방식 | Beesuh 데이터 루트 | Rhiza DataDir | 프로세스 잠금 |
 | --- | --- | --- | --- |
@@ -74,7 +91,7 @@ Kubernetes 예제의 종료 유예 시간은 120초이며, 이 시간 안에 DB 
 보장은 없습니다.
 SIGKILL이나 전원 손실은 정상 종료 절차를 실행하지 못합니다.
 근거: [CLI](../cmd/beesuh/main.go), [Runtime.Close](../runtime.go),
-[Rhiza embedded lifecycle](https://github.com/mrchypark/rhiza/blob/66e2416b52e3d64aa86134b7b0c8b70c5ace88be/docs/embedded-lifecycle.md#L9-L31).
+[Rhiza embedded lifecycle](https://github.com/mrchypark/rhiza/blob/e0626a3b9d15c63eabc4edc559fa00c94004e3df/docs/embedded-lifecycle.md#L9-L31).
 
 ## 장애 복구와 볼륨 손실
 
@@ -99,11 +116,19 @@ PVC 스냅샷은 정상 종료 절차를 거쳐 프로세스가 완전히 종료
 주장하지 않습니다.
 
 기존 저장 형식이나 아카이브를 자동으로 이전하는 절차는 제공하지 않습니다.
-v0.23.3에서 만든 DataDir를 v0.27.5로 다시 여는 검사는 아래 범위를 다룹니다.
+v0.27.5에서 만든 DataDir를 v0.30.3으로 다시 여는 검사는 아래 범위를 다룹니다.
 업그레이드하기 전에 README의 안내를 확인하고 기존 데이터,
 아카이브와 이전 바이너리를 보존하세요. 여기서 말하는 자동 이전 미지원은 기존
 Rhiza 저장 형식의 변환에 관한 것으로, 런타임의 애플리케이션 스키마 migration
 호출과는 구분합니다. 기존 파일을 복사해 호환성이 확인되었다고 판단하지 마세요.
+Rhiza v0.28.0부터의 LatticeDB Go v0.17.0 저장 형식은 구 SDK로 되돌릴 수 없고
+혼합 버전 HA나 롤링 업그레이드를 지원하지 않습니다. 새 버전으로 연 파일을
+구 버전에 다시 연결하지 말고 원본 백업을 업그레이드 검증이 끝날 때까지 보존하세요.
+구 materialization과 checkpoint는 자동 이전되지 않고 거부될 수 있습니다.
+이 경우 업그레이드 전에 보존한 v0.27.5 복사본에서 애플리케이션 데이터를
+논리적으로 내보낸 뒤 새 v0.30.3 DataDir에 가져와야 합니다. Beesuh는 현재
+자동 export/import 명령을 제공하지 않으므로 이 경로는 별도 구현이 필요한
+복구 차단 상태입니다.
 근거: [README의 기존 Rhiza 데이터 업그레이드 안내](../README.md).
 
 ## Kubernetes의 로컬 초기화와 재열기 검증
@@ -138,7 +163,7 @@ init은 shell 없이 `/usr/local/bin/beesuh -storage-init -data-dir /data/beesuh
 
 메인은 init과 같은 이미지, PVC, `/data/beesuh/rhiza` DataDir와 저장소 식별 설정으로
 다시 엽니다. 이는 보존된 PVC의 **로컬 초기화와 재열기 검증**이며 로컬 WAL 복구가
-일어날 수 있습니다. 근거는 [embedded lifecycle의 Open/Close 계약](https://github.com/mrchypark/rhiza/blob/66e2416b52e3d64aa86134b7b0c8b70c5ace88be/docs/embedded-lifecycle.md#L9-L31)입니다.
+일어날 수 있습니다. 근거는 [embedded lifecycle의 Open/Close 계약](https://github.com/mrchypark/rhiza/blob/e0626a3b9d15c63eabc4edc559fa00c94004e3df/docs/embedded-lifecycle.md#L9-L31)입니다.
 현재 구성은 기본 임베디드 단일 voter `Local:false`이며 아카이브가 없습니다.
 새 Local 아카이브 복구 기능이나 볼륨 손실 복구를 구현했다는 뜻은 아닙니다.
 로컬 CLI와 Docker에서는 메인 시작이 SDK를 열므로 별도 init이 필요하지 않습니다.
@@ -159,12 +184,12 @@ BeforeAck/RPO0나 분산 fencing을 새 릴리스 조건으로 요구하지 않�
 이 문서는 현재 소스와 커밋이 고정된 Rhiza 공식 문서를 대조한 운영 안내입니다.
 CI는 Go 코드 형식, vet, 일반 테스트와 race 테스트, CGo 없이 빌드하는
 Darwin arm64 바이너리, linux/amd64 Docker 빌드와 스모크 테스트를 검사합니다.
-별도 교차 버전 검사에서는 v0.23.3으로 실행·대화 기록·세션을 만든 프로세스를
-SIGKILL로 종료합니다. 같은 DataDir를 v0.27.5로 열어 모델을 다시 호출하지 않고
+별도 교차 버전 검사에서는 v0.27.5로 실행·대화 기록·세션을 만든 프로세스를
+SIGKILL로 종료합니다. 같은 DataDir를 v0.30.3으로 열어 모델을 다시 호출하지 않고
 결과를 재사용하는지, 복구한 대화 기록으로 새 실행을 이어갈 수 있는지 확인합니다.
 이 검사는 기존 connection·cancellation·recovery-fence 레코드의 교차 버전 호환성과
 다운그레이드를 다루지 않습니다. 후보 커밋의 검사 결과는 해당 PR에서 확인하세요.
-상세 범위는 [v0.27.5 평가](rhiza-0.27.5-assessment.md)를 참고하세요.
+상세 범위는 [v0.30.3 평가](rhiza-0.30.3-assessment.md)를 참고하세요.
 
 Docker CI는 동일 볼륨을 사용하는 init과 메인 실행 및 TLS 인증을 검사합니다.
 해당 버전의 실제 검사 결과는 릴리스 CI와 릴리스 노트에서 확인하세요.

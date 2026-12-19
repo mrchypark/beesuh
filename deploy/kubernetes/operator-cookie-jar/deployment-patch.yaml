@@ -1,0 +1,27 @@
+- op: replace
+  path: /spec/template/spec/initContainers/1/args
+  value:
+    - /bin/lightpanda
+    - serve
+    - --host
+    - 127.0.0.1
+    - --port
+    - "9222"
+    - --block-private-networks
+    - --http-proxy
+    - $(BROWSER_PROXY_URL)
+    - --cookie
+    - /cookies/session/jar.json
+    - --cookie-jar
+    - /cookies/session/jar.json
+- op: add
+  path: /spec/template/spec/initContainers/1/volumeMounts/-
+  value:
+    name: cookies
+    mountPath: /cookies
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: cookies
+    persistentVolumeClaim:
+      claimName: beesuh-operator-cookies

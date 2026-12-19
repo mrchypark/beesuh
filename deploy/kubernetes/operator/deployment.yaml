@@ -1,0 +1,114 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: beesuh-operator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: beesuh-operator
+  template:
+    metadata:
+      labels:
+        app: beesuh-operator
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: storage-init
+          image: beesuh:browser-local
+          imagePullPolicy: IfNotPresent
+          command: [/usr/local/bin/beesuh]
+          args: [-storage-init, -data-dir, /data/beesuh]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+        - name: lightpanda
+          image: lightpanda/browser@sha256:5155055fcc17f274052b39b434eb34857fb6874bc5883ddce229168becbb0910
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          args: [/bin/lightpanda, serve, --host, 127.0.0.1, --port, "9222", --block-private-networks, --http-proxy, $(BROWSER_PROXY_URL)]
+          env:
+            - {name: HOME, value: /tmp}
+            - {name: LIGHTPANDA_DISABLE_TELEMETRY, value: "true"}
+            - name: BROWSER_PROXY_URL
+              valueFrom:
+                configMapKeyRef: {name: beesuh-operator-config, key: browser-proxy-url}
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "grep -Eq '^[[:space:]]*[0-9]+:[[:space:]]+0100007F:2406[[:space:]]+00000000:0000[[:space:]]+0A' /proc/net/tcp"
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: beesuh
+          image: beesuh:browser-local
+          imagePullPolicy: IfNotPresent
+          stdin: true
+          tty: false
+          args:
+            - -backend
+            - native
+            - -data-dir
+            - /data/beesuh
+            - -interactive
+            - -workspace
+            - $(BEESUH_WORKSPACE)
+            - -session
+            - $(BEESUH_SESSION)
+            - -browser-cdp
+            - ws://127.0.0.1:9222/
+          env:
+            - name: BEESUH_WORKSPACE
+              valueFrom:
+                configMapKeyRef: {name: beesuh-operator-config, key: workspace}
+            - name: BEESUH_SESSION
+              valueFrom:
+                configMapKeyRef: {name: beesuh-operator-config, key: session}
+            - name: BEESUH_MODEL_URL
+              valueFrom:
+                configMapKeyRef: {name: beesuh-operator-config, key: model-url}
+            - name: BEESUH_MODEL
+              valueFrom:
+                configMapKeyRef: {name: beesuh-operator-config, key: model}
+            - name: BEESUH_MODEL_API_KEY
+              valueFrom:
+                secretKeyRef: {name: beesuh-operator-model, key: api-key, optional: true}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: beesuh-operator-data
+        - name: tmp
+          emptyDir: {}

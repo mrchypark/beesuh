@@ -245,14 +245,23 @@ func (g *workerGate) watch(s *workerSession) {
 func (g *workerGate) business(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	s := g.current
-	if s == nil || s.ctx.Err() != nil || !g.matches(s.ctx, s.epoch) {
-		g.stopLocked()
+	if s == nil || s.ctx.Err() != nil {
 		g.mu.Unlock()
 		http.Error(w, "worker inactive", 503)
 		return
 	}
 	s.requests.Add(1)
 	g.mu.Unlock()
+	if !g.matches(s.ctx, s.epoch) {
+		s.requests.Done()
+		g.mu.Lock()
+		if g.current == s {
+			g.stopLocked()
+		}
+		g.mu.Unlock()
+		http.Error(w, "worker inactive", 503)
+		return
+	}
 	defer s.requests.Done()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()

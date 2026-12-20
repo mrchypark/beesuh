@@ -44,7 +44,7 @@ authority=${proxy#http://}
 host=${authority%:*}
 port=${authority##*:}
 case "$host" in ''|*[!a-zA-Z0-9.-]*) echo 'invalid proxy host' >&2; exit 64;; esac
-case "$port" in ''|*[!0-9]*) echo 'invalid proxy port' >&2; exit 64;; esac
+case "$port" in ''|0*|*[!0-9]*) echo 'invalid proxy port' >&2; exit 64;; esac
 if [ "$proxy" != "http://$host:$port" ] || [ "${#port}" -gt 5 ] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
     echo 'expected http://host:port' >&2
     exit 64

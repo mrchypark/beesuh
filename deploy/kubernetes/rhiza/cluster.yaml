@@ -15,8 +15,15 @@ spec:
   workload:
     podTemplate:
       spec:
+        terminationGracePeriodSeconds: 30
+        securityContext:
+          runAsNonRoot: true
         containers:
           - name: beesuh
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
             image: registry.example.invalid/beesuh:replace-me
             args: ["-listen", "0.0.0.0:8080", "-managed-inbox", "-managed-token-file", "/private/token"]
             env:
@@ -29,6 +36,10 @@ spec:
             ports:
               - {name: http, containerPort: 8080, protocol: TCP}
               - {name: peer-quic, containerPort: 9000, protocol: UDP}
+            livenessProbe:
+              httpGet: {path: /livez, port: 8080}
+              timeoutSeconds: 4
+              periodSeconds: 10
             readinessProbe:
               httpGet: {path: /readyz, port: 8080}
               timeoutSeconds: 4

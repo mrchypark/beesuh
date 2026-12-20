@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -284,6 +285,14 @@ func (b *statefulBrowser) callChecked(ctx context.Context, workspace, session, a
 		u, err := url.Parse(raw)
 		if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 			return nil, errors.New("beesuh: invalid browser navigation URL")
+		}
+		// Operator-only CDP mode may target local apps, but always reject cloud metadata endpoints.
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if host == "metadata.google.internal" || host == "metadata.goog" {
+			return nil, errors.New("beesuh: browser navigation to metadata endpoint is forbidden")
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil && ip.Unmap().IsLinkLocalUnicast() {
+			return nil, errors.New("beesuh: browser navigation to link-local address is forbidden")
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)

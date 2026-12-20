@@ -123,7 +123,12 @@ func (d *managedRuntimeDB) Execute(ctx context.Context, q rhiza.ExecuteRequest) 
 		if freshNotSubmitted(err) {
 			return rhiza.ExecuteResponse{}, err
 		}
-		return rhiza.ExecuteResponse{}, d.block(id, err)
+		blockID := id
+		var unresolved *ManagedUnresolvedError
+		if errors.As(err, &unresolved) && unresolved.RequestID != "" {
+			blockID = unresolved.RequestID
+		}
+		return rhiza.ExecuteResponse{}, d.block(blockID, err)
 	}
 	// A missing or replaced intent rolls back the entire business transaction.
 	clear := d.clear(id, hash)

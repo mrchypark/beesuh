@@ -9,10 +9,10 @@ voter in process. Do not apply this directory's Local StatefulSet or add a
 database sidecar. Three Ready Pods do not by themselves prove quorum or
 application failover. Check voter membership and cross-Pod linearizable reads.
 
-### Rhiza v0.48.5 deployment checks
+### Rhiza v0.48.7 deployment checks
 
 Match the Beesuh binary's Rhiza dependency, Operator and profile `InitImage`
-to v0.48.5. Stop if a template or historical recipe still selects an older version.
+to v0.48.7. Stop if a template or historical recipe still selects an older version.
 Verify the installed CRDs and RBAC with the administrator and confirm that
 only one Operator watches the target namespace. Do not modify shared CRDs
 or another application's watcher. Use a dedicated namespace, private runtime
@@ -26,7 +26,7 @@ See the [v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 
 ### Embedded GuardOnly: disposable manual drill
 
-These are the GuardOnly contract requirements carried by this v0.48.5 profile, **not**
+These are the GuardOnly contract requirements carried by this v0.48.7 profile, **not**
 the ordinary [inbox manifest](rhiza/cluster.yaml). See the
 [Kiri drill report](../../docs/kiri-beesuh-guardonly-2026-12-15.md) for observed results.
 This is a one-time generation change, not continuous disaster recovery.

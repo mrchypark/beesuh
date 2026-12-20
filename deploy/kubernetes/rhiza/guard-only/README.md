@@ -1,4 +1,4 @@
-# Disposable Embedded GuardOnly drill (v0.48.5)
+# Disposable Embedded GuardOnly drill (v0.48.7)
 
 See the historical [Kiri drill evidence (v0.38.0)](../../../../docs/kiri-beesuh-guardonly-2026-12-15.md).
 Use the [manual drill](../../README.md#embedded-guardonly-disposable-manual-drill)
@@ -13,9 +13,9 @@ permissions (host SelfSubjectReview and SelfSubjectAccessReview, operator
 SelfSubjectAccessReview). Pin the official operator to the exact InitImage
 digest from profile.template.json. Check the running image, not just its tag.
 Mount the disposable S3 CA on the operator as well as on Beesuh and set
-`SSL_CERT_FILE` to that file. The v0.48.5 CR rejects `imagePullPolicy`;
+`SSL_CERT_FILE` to that file. The v0.48.7 CR rejects `imagePullPolicy`;
 preload the exact digest for the generated IfNotPresent Pods.
-rbac.yaml supplements base RBAC with the namespaced v0.48.5 guard roles and the
+rbac.yaml supplements base RBAC with the namespaced v0.48.7 guard roles and the
 cluster-scoped `rhiza-guard-host-self-review` ClusterRole/ClusterRoleBinding
 (for SelfSubjectReview and SelfSubjectAccessReview); no SQL Secret grant is added. Confirm actual subject names.
 

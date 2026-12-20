@@ -9,7 +9,7 @@ one Pod. The [Kiri worker test](../../../docs/kiri-beesuh-worker-2026-12-15.md)
 used a single container with Lightpanda; the base worker sample omits CDP.
 For browser tools, see the [single-container build and overlay](browser-worker/).
 
-Use the v0.48.5 Operator, init image and Go SDK together. The [cluster](cluster.yaml)
+Use the v0.48.7 Operator, init image and Go SDK together. The [cluster](cluster.yaml)
 runs three embedded voters, not three independent chat workers. Follow the
 [Kiri setup and measured recovery](../../../docs/kiri-beesuh-verified-2026-12-15.md)
 for the namespace-scoped operator, CRDs, RBAC and isolated storage prerequisites.

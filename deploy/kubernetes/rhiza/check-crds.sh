@@ -2,12 +2,12 @@
 # Read-only. Run from a Beesuh checkout with the pinned Go module cached.
 set -eu
 context=${1:?explicit Kubernetes context required}
-version=v0.48.5
+version=v0.48.7
 chart="$(go env GOMODCACHE)/github.com/mrchypark/rhiza@$version/deploy/helm/rhiza-operator"
 test "$(yq '.appVersion' "$chart/Chart.yaml")" = "$version"
 result=0
-for file in cluster-crd.yaml crd.yaml; do
-    expected=$(yq -o=json "$chart/crds/$file")
+for path in "$chart"/crds/*.yaml; do
+    expected=$(yq -o=json "$path")
     name=$(printf '%s' "$expected" | jq -er '.metadata.name')
     live=$(kubectl --context "$context" get crd "$name" -o json)
     printf '%s\n%s\n' "$expected" "$live" | jq -es '

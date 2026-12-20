@@ -6,7 +6,9 @@ version=v0.48.7
 chart="$(go env GOMODCACHE)/github.com/mrchypark/rhiza@$version/deploy/helm/rhiza-operator"
 test "$(yq '.appVersion' "$chart/Chart.yaml")" = "$version"
 result=0
+test -d "$chart/crds" || { echo "missing CRD directory: $chart/crds" >&2; exit 1; }
 for path in "$chart"/crds/*.yaml; do
+    test -f "$path" || { echo "no CRD manifests in $chart/crds" >&2; exit 1; }
     expected=$(yq -o=json "$path")
     name=$(printf '%s' "$expected" | jq -er '.metadata.name')
     live=$(kubectl --context "$context" get crd "$name" -o json)

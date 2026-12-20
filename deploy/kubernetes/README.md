@@ -43,8 +43,11 @@ This is a one-time generation change, not continuous disaster recovery.
    (`floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5`)
    with test credentials and a disposable bucket, not the local development
    VersityGW endpoint. Never fall back to live storage.
-3. Pin both Operator and `InitImage` to
-   `ghcr.io/mrchypark/rhiza-operator@sha256:c7e6734e26f7d94c9ae7294e41944fbb548de95f4be8f2d7645c718ae12c972a`.
+3. Pin both Operator and `InitImage` to the verified **v0.48.7**
+   `ghcr.io/mrchypark/rhiza-operator@sha256:<digest>` image (the historical
+   v0.38.0 drill recorded in [kiri-beesuh-guardonly-2026-12-15.md](../../docs/kiri-beesuh-guardonly-2026-12-15.md)
+   used `sha256:c7e6734e26f7d94c9ae7294e41944fbb548de95f4be8f2d7645c718ae12c972a`;
+   do not pair it with v0.48.7).
    Set `WriterImage` to the **same Beesuh image by digest** as the sole
    application container. Use immutable Secret `runtime`, key `runtime.json`,
    with `EmbeddedRuntime: true`; omit `GuardOnly.SQLSecret`. Use
@@ -167,9 +170,9 @@ the PVC profile below can be converted to managed mode by scaling replicas.
 
 ## Local single-node profile
 
-Current source uses Rhiza v0.40.0; the v0.30.3 and image-validation details below
+Current source uses Rhiza v0.48.7; the v0.30.3 and image-validation details below
 are historical and do not establish the current source or image's Kubernetes
-runtime, PVC recovery, or upgrade behavior. See the [current assessment](../../docs/rhiza-0.40.0-assessment.md).
+runtime, PVC recovery, or upgrade behavior. See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 
 This profile runs one Beesuh process with embedded Rhiza v0.30.3, pinned to
 [commit e0626a3b9d15c63eabc4edc559fa00c94004e3df](https://github.com/mrchypark/rhiza/tree/e0626a3b9d15c63eabc4edc559fa00c94004e3df).

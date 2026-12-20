@@ -10,8 +10,9 @@ Run `sh ../check-crds.sh kiri` first. Stop on mismatch; never install CRDs or
 shared roles here. Require one approved watcher, both canonical chart service
 accounts in the same fresh namespace, and existing Node get and self-review
 permissions (host SelfSubjectReview and SelfSubjectAccessReview, operator
-SelfSubjectAccessReview). Pin the official operator to the exact InitImage
-digest from profile.template.json. Check the running image, not just its tag.
+SelfSubjectAccessReview). Pin both the official operator and `InitImage` in
+`profile.template.json` (replacing `REPLACE_WITH_RHIZA_OPERATOR_IMAGE_BY_DIGEST`)
+to the exact verified v0.48.7 digest. Check the running image, not just its tag.
 Mount the disposable S3 CA on the operator as well as on Beesuh and set
 `SSL_CERT_FILE` to that file. The v0.48.7 CR rejects `imagePullPolicy`;
 preload the exact digest for the generated IfNotPresent Pods.

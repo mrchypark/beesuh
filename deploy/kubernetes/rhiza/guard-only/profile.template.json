@@ -1,6 +1,14 @@
 {
   "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
-  "InitImage": "ghcr.io/mrchypark/rhiza-operator@sha256:99059fcc9975eeab09e4ff2daa7e7328abd9af3ebc78633cc9b2244cfe9963ce",
+  "InitImage": "REPLACE_WITH_RHIZA_OPERATOR_IMAGE_BY_DIGEST",
+  "WriterImage": "REPLACE_WITH_BEESUH_IMAGE_BY_DIGEST",
+  "Service": "beesuh-guard",
+  "Policy": {
+    "failureGraceSeconds": 300,
+    "cooldownSeconds": 3600,
+    "maxRecoveriesPerDay": 1,
+    "allowDataLoss": false
+  },
   "PeerPort": 9090,
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "ProfileSecretName": "runtime",
@@ -15,17 +23,5 @@
     "objstore_access_key": "REPLACE_WITH_YOUR_ACCESS_KEY",
     "objstore_secret_key": "REPLACE_WITH_YOUR_SECRET_KEY",
     "objstore_durability": "before-ack"
-  },
-  "EmbeddedRuntime": true,
-  "GuardOnly": {
-    "Version": "before-ack-guard-v1",
-    "Policy": {
-      "failureGraceSeconds": 300,
-      "cooldownSeconds": 3600,
-      "maxRecoveriesPerDay": 1,
-      "allowDataLoss": false
-    },
-    "WriterImage": "REPLACE_WITH_BEESUH_IMAGE_BY_DIGEST",
-    "Service": "beesuh-guard"
   }
 }

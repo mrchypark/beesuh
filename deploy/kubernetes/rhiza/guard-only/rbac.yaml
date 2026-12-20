@@ -45,6 +45,10 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [beesuh-guard]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -59,3 +63,28 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: rhiza-guard-pin-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rhiza-guard-host-self-review
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [selfsubjectreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [selfsubjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rhiza-guard-host-self-review
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-managed-host
+    namespace: beesuh-guard-example
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhiza-guard-host-self-review

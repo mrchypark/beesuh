@@ -24,26 +24,27 @@ func TestEmbeddedGuardProfile(t *testing.T) {
 		"REPLACE_WITH_YOUR_REGION", "us-east-1",
 		"REPLACE_WITH_YOUR_ACCESS_KEY", "test",
 		"REPLACE_WITH_YOUR_SECRET_KEY", "test",
+		"REPLACE_WITH_RHIZA_OPERATOR_IMAGE_BY_DIGEST", "ghcr.io/mrchypark/rhiza-operator@sha256:"+digest,
 		"REPLACE_WITH_BEESUH_IMAGE_BY_DIGEST", "localhost/beesuh-drill@sha256:"+digest,
 	).Replace(string(data))
 	p, err := operator.DecodeV1Alpha2RuntimeProfile(strings.NewReader(profile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.EmbeddedRuntime || p.GuardOnly == nil || p.GuardOnly.SQLSecret != nil || p.GuardOnly.Policy.AllowDataLoss {
-		t.Fatal("expected embedded GuardOnly without SQLSecret or data loss")
+	if !p.HasGuardProfile() || p.Policy.AllowDataLoss {
+		t.Fatal("expected guard profile without data loss")
 	}
-	// OFF is a CR setting. The runtime Secret still requires positive thresholds.
+	// OFF is a CR setting. The runtime Secret still requires a guard profile.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(profile), &raw); err != nil {
 		t.Fatal(err)
 	}
-	var guard map[string]json.RawMessage
-	if err := json.Unmarshal(raw["GuardOnly"], &guard); err != nil {
+	var policy map[string]json.RawMessage
+	if err := json.Unmarshal(raw["Policy"], &policy); err != nil {
 		t.Fatal(err)
 	}
-	delete(guard, "Policy")
-	raw["GuardOnly"], err = json.Marshal(guard)
+	policy["maxRecoveriesPerDay"] = json.RawMessage(`-1`)
+	raw["Policy"], err = json.Marshal(policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +53,6 @@ func TestEmbeddedGuardProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := operator.DecodeV1Alpha2RuntimeProfile(bytes.NewReader(invalid)); err == nil {
-		t.Fatal("accepted GuardOnly without Policy")
+		t.Fatal("accepted invalid Policy")
 	}
 }

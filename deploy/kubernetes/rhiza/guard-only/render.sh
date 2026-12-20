@@ -26,7 +26,7 @@ openssl rand -hex 32 | tr -d '\n' > "$PRIVATE/token"
 test "$(wc -c < "$PRIVATE/token")" -eq 64
 openssl rand -hex 32 > "$PRIVATE/admin"
 jq --arg ns "$NS" --arg image "$IMAGE" --rawfile admin "$PRIVATE/admin" '
-  .GuardOnly.WriterImage=$image |
+  .WriterImage=$image |
   .Storage |= (.admin_token=($admin|rtrimstr("\n")) |
     .objstore_endpoint=("s3."+$ns+".svc:8443") |
     .objstore_bucket=$ns | .objstore_prefix=$ns |

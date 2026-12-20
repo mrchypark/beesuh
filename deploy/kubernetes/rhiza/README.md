@@ -1,6 +1,6 @@
 # Beesuh on the official Rhiza Operator
 
-For the separate [Embedded GuardOnly drill](guard-only/), use its own profile, CR, RBAC and Service. Run `sh check-crds.sh kiri` before any Kiri deployment; stop on mismatch.
+For the separate [embedded writer recovery drill](guard-only/), use its own profile, CR, RBAC and Service. Run `sh check-crds.sh kiri` before any Kiri deployment; stop on mismatch.
 
 For chat, models and background execution use [worker.yaml](worker.yaml)
 instead of the inbox-only cluster below. Configure the model and credentials

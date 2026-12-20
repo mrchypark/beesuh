@@ -50,7 +50,7 @@ go run ./cmd/beesuh \
 SIGKILL하고 v0.40.0에서 다시 여는 로컬 검사는 통과했습니다. 다만 v0.40.0의 압축·
 inline archive tail은 새 클러스터용 선택 기능이며 이전 리더가 열 수 없습니다.
 기존 데이터와 바이너리를 보존하고, 기존 클러스터에는 새 저장 형식을 임의로 켜지 마세요.
-관리형 예제는 자동 복구를 끈 상태입니다. [Embedded GuardOnly 수동 시험](deploy/kubernetes/README.md#embedded-guardonly-disposable-manual-drill)은
+관리형 예제는 자동 복구를 끈 상태입니다. [Embedded writer 수동 복구 시험](deploy/kubernetes/README.md#embedded-writer-disposable-manual-drill)은
 원본 세대를 영구 봉인하므로 별도 폐기용 환경에서만 수행하세요. Pod 교체나 연속 재해 복구와는 다릅니다.
 
 **과거 검증:** 같은 Beesuh 소스를 각각 Rhiza v0.30.3과 v0.37.0으로 빌드해

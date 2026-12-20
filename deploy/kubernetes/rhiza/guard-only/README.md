@@ -1,7 +1,7 @@
-# Disposable Embedded GuardOnly drill (v0.48.7)
+# Disposable embedded writer recovery drill (v0.48.7)
 
 See the historical [Kiri drill evidence (v0.38.0)](../../../../docs/kiri-beesuh-guardonly-2026-12-15.md).
-Use the [manual drill](../../README.md#embedded-guardonly-disposable-manual-drill)
+Use the [manual drill](../../README.md#embedded-writer-disposable-manual-drill)
 for the irreversible boundary and proof requirements. No rolling, scaling, PVC,
 reuse, automatic takeover or continuous DR. These scripts never seal a source.
 
@@ -58,7 +58,7 @@ create_guard "$PRIVATE/source-service.yaml"
 kube_guard get service beesuh-guard -o json > "$PRIVATE/original-service.json"
 ```
 
-Keep all three positive GuardOnly.Policy thresholds even with
+Keep all three positive top-level `Policy` thresholds even with
 `automaticRecovery: "OFF"`; otherwise the runtime profile decoder rejects
 the Secret. OFF is a manual drill: the operator does **not** publish
 `embedded-guard-armed` in this mode. Never create that annotation yourself.

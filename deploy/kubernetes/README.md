@@ -18,17 +18,18 @@ only one Operator watches the target namespace. Do not modify shared CRDs
 or another application's watcher. Use a dedicated namespace, private runtime
 Secret and isolated VersityGW bucket/prefix with `before-ack` durability.
 
-Keep `EmbeddedRuntime: true` and `automaticRecovery: "OFF"` for the baseline.
-Do not enable Embedded GuardOnly by changing the CR alone. If quorum is
-lost or the recovery generation changes, stop business traffic and follow
+Keep `automaticRecovery: "OFF"` for the baseline and use the top-level
+`WriterImage`, `Service`, and `Policy` fields in `V1Alpha2RuntimeProfile`.
+Do not add removed `EmbeddedRuntime`, `GuardOnly`, or `SQLSecret` fields.
+If quorum is lost or the recovery generation changes, stop business traffic and follow
 the [recovery boundaries](../../docs/ha-operations.md) before any activation.
-See the [v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
+See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 
-### Embedded GuardOnly: disposable manual drill
+### Embedded writer: disposable manual drill
 
-These are the GuardOnly contract requirements carried by this v0.48.7 profile, **not**
+These are the embedded writer recovery contract requirements carried by this v0.48.7 profile, **not**
 the ordinary [inbox manifest](rhiza/cluster.yaml). See the
-[Kiri drill report](../../docs/kiri-beesuh-guardonly-2026-12-15.md) for observed results.
+[historical Kiri drill report](../../docs/kiri-beesuh-guardonly-2026-12-15.md) for observed v0.38.0 results.
 This is a one-time generation change, not continuous disaster recovery.
 
 1. **Check the binary first.** Wrap the complete HTTP mux exactly once,
@@ -50,10 +51,11 @@ This is a one-time generation change, not continuous disaster recovery.
    do not pair it with v0.48.7).
    Set `WriterImage` to the **same Beesuh image by digest** as the sole
    application container. Use immutable Secret `runtime`, key `runtime.json`,
-   with `EmbeddedRuntime: true`; omit `GuardOnly.SQLSecret`. Use
+   with top-level `WriterImage`, `Service`, and `Policy` fields (do not add
+   removed `EmbeddedRuntime`, `GuardOnly`, or `SQLSecret` fields). Use
    `before-ack-guard-v1`, three replicas, `automaticRecovery: "OFF"`,
    HTTP readiness at `GET /readyz` on port 8080 and UDP peer port 9090.
-   Even with `OFF`, the runtime decoder requires positive `GuardOnly.Policy`
+   Even with `OFF`, the runtime decoder requires positive `Policy`
    thresholds. Use the [profile](rhiza/guard-only/profile.template.json)
    values: `failureGraceSeconds: 300`, `cooldownSeconds: 3600`,
    `maxRecoveriesPerDay: 1` and `allowDataLoss: false`.

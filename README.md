@@ -45,7 +45,7 @@ go run ./cmd/beesuh \
 
 ### 기존 Rhiza 데이터의 업그레이드
 
-현재 [go.mod](go.mod)는 Rhiza v0.48.7을 사용합니다. 이전 버전의 로컬 복구와 운영 제약은 [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)를
+현재 [go.mod](go.mod)는 Rhiza v0.49.1을 사용합니다. 이전 버전의 로컬 복구와 운영 제약은 [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)를
 참고하세요. 같은 Beesuh 소스로 v0.38.0 데이터를 만든 뒤
 SIGKILL하고 v0.40.0에서 다시 여는 로컬 검사는 통과했습니다. 다만 v0.40.0의 압축·
 inline archive tail은 새 클러스터용 선택 기능이며 이전 리더가 열 수 없습니다.

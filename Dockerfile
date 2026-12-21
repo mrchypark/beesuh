@@ -12,18 +12,20 @@ ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /out/beesuh ./cmd/beesuh
+    go build -trimpath -ldflags="-s -w -buildid=" -o /out/beesuh ./cmd/beesuh \
+    && mkdir -p /out/app /out/data \
+    && printf 'root:x:0:0:root:/root:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\nbeesuh:x:10001:10001:beesuh:/app:/sbin/nologin\nnonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin\n' > /out/passwd \
+    && printf 'root:x:0:\nnobody:x:65534:\nbeesuh:x:10001:\nnonroot:x:65532:\n' > /out/group
 
-FROM alpine:3.22
-RUN apk add --no-cache ca-certificates \
-    && addgroup -g 10001 beesuh \
-    && adduser -D -u 10001 -G beesuh beesuh \
-    && mkdir -p /app /data \
-    && chown beesuh:beesuh /app /data
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/passwd /etc/passwd
+COPY --from=build /out/group /etc/group
+COPY --from=build --chown=10001:10001 /out/app /app
+COPY --from=build --chown=10001:10001 /out/data /data
+COPY --from=build --chmod=0555 /out/beesuh /usr/local/bin/beesuh
 
-COPY --from=build /out/beesuh /usr/local/bin/beesuh
 USER beesuh
 WORKDIR /app
 EXPOSE 8080
-ENTRYPOINT ["beesuh"]
+ENTRYPOINT ["/usr/local/bin/beesuh"]
 CMD ["-listen", "0.0.0.0:8080", "-data-dir", "/data"]

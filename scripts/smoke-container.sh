@@ -134,7 +134,7 @@ containers="$container $containers"
 docker cp "$work/bee-config" "$container:/config"
 docker start "$container" >/dev/null
 test "$(docker inspect --format '{{.Config.User}}' "$container")" = beesuh
-test "$(docker exec "$container" id -u)" -ne 0
+test "$(ps -o uid= -p "$(docker inspect --format '{{.State.Pid}}' "$container")" | tr -d ' ')" -ne 0
 if docker cp "$container:/config/key.pem" "$work/unexpected-private-key" >"$work/private-key-check.log" 2>&1; then
   printf '%s\n' 'Issuer private key reached the application container' >&2
   exit 1

@@ -9,10 +9,10 @@ voter in process. Do not apply this directory's Local StatefulSet or add a
 database sidecar. Three Ready Pods do not by themselves prove quorum or
 application failover. Check voter membership and cross-Pod linearizable reads.
 
-### Rhiza v0.49.1 deployment checks
+### Rhiza v0.51.1 deployment checks
 
 Match the Beesuh binary's Rhiza dependency, Operator and profile `InitImage`
-to v0.49.1. Stop if a template or historical recipe still selects an older version.
+to v0.51.1. Stop if a template or historical recipe still selects an older version.
 Verify the installed CRDs and RBAC with the administrator and confirm that
 only one Operator watches the target namespace. Do not modify shared CRDs
 or another application's watcher. Use a dedicated namespace, private runtime
@@ -27,7 +27,7 @@ See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 
 ### Embedded writer: disposable manual drill
 
-These are the embedded writer recovery contract requirements carried by this v0.49.1 profile, **not**
+These are the embedded writer recovery contract requirements carried by this v0.51.1 profile, **not**
 the ordinary [inbox manifest](rhiza/cluster.yaml). See the
 [historical Kiri drill report](../../docs/kiri-beesuh-guardonly-2026-12-15.md) for observed v0.38.0 results.
 This is a one-time generation change, not continuous disaster recovery.
@@ -44,11 +44,11 @@ This is a one-time generation change, not continuous disaster recovery.
    (`floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5`)
    with test credentials and a disposable bucket, not the local development
    VersityGW endpoint. Never fall back to live storage.
-3. Pin both Operator and `InitImage` to the verified **v0.49.1**
+3. Pin both Operator and `InitImage` to the verified **v0.51.1**
    `ghcr.io/mrchypark/rhiza-operator@sha256:<digest>` image (the historical
    v0.38.0 drill recorded in [kiri-beesuh-guardonly-2026-12-15.md](../../docs/kiri-beesuh-guardonly-2026-12-15.md)
    used `sha256:c7e6734e26f7d94c9ae7294e41944fbb548de95f4be8f2d7645c718ae12c972a`;
-   do not pair it with v0.49.1).
+   do not pair it with v0.51.1).
    Set `WriterImage` to the **same Beesuh image by digest** as the sole
    application container. Use immutable Secret `runtime`, key `runtime.json`,
    with top-level `WriterImage`, `Service`, and `Policy` fields (do not add
@@ -172,7 +172,7 @@ the PVC profile below can be converted to managed mode by scaling replicas.
 
 ## Local single-node profile
 
-Current source uses Rhiza v0.49.1; the v0.30.3 and image-validation details below
+Current source uses Rhiza v0.51.1; the v0.30.3 and image-validation details below
 are historical and do not establish the current source or image's Kubernetes
 runtime, PVC recovery, or upgrade behavior. See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 

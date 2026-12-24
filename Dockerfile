@@ -9,10 +9,11 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG TARGETOS
 ARG TARGETARCH
+ARG RHIZA_OBJSTORE_TAGS=
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w -buildid=" -o /out/beesuh ./cmd/beesuh \
+    go build ${RHIZA_OBJSTORE_TAGS:+-tags="$RHIZA_OBJSTORE_TAGS"} -trimpath -ldflags="-s -w -buildid=" -o /out/beesuh ./cmd/beesuh \
     && mkdir -p /out/app /out/data \
     && printf 'root:x:0:0:root:/root:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\nbeesuh:x:10001:10001:beesuh:/app:/sbin/nologin\nnonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin\n' > /out/passwd \
     && printf 'root:x:0:\nnobody:x:65534:\nbeesuh:x:10001:\nnonroot:x:65532:\n' > /out/group

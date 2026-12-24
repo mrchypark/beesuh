@@ -62,11 +62,11 @@ jobs:
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: go vet
-        run: go vet ./...
+        run: go vet -tags s3,gcs,azure ./...
       - name: go test
-        run: go test -count=1 -timeout 900s ./...
+        run: go test -tags s3,gcs,azure -count=1 -timeout 900s ./...
       - name: go test (race)
-        run: go test -race -count=1 -timeout 1200s ./...
+        run: go test -race -tags s3,gcs,azure -count=1 -timeout 1200s ./...
       - name: Darwin arm64 without CGo
         shell: sh
         run: |
@@ -100,7 +100,7 @@ jobs:
             grep -F -- "--- FAIL: TestRhizaQueryCancellationKeepsHTTPCategory/$mode (" "$work/baseline-query.log"
           done
           test "$(grep -c 'Query lost context cause:' "$work/baseline-query.log")" -eq 2
-      - name: Retained local data from Rhiza v0.38.0 to v0.49.1
+      - name: Retained local data from Rhiza v0.38.0 to v0.51.1
         shell: sh
         run: |
           set -eu
@@ -120,7 +120,7 @@ jobs:
           candidate=$(go list -mod=readonly -m -f '{{.Version}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
           printf 'Rhiza seed=%s verify=%s\n' "$seed" "$candidate"
           test "$seed" = "$(printf '%s\n' v0.38.0 v0.17.2)"
-          test "$candidate" = "$(printf '%s\n' v0.49.1 v0.17.2)"
+          test "$candidate" = "$(printf '%s\n' v0.51.1 v0.17.2)"
           # The normal suite separately verifies a same-version crash and reopen.
           go test -mod=readonly -modfile="$work/seed.mod" -c -o "$work/seed.test" .
           BEESUH_RECOVERY_SEED_BINARY="$work/seed.test" go test -mod=readonly -count=1 -timeout 120s -v -run '^TestSingleNodeDurableRecovery$' . >"$work/reopen.log" 2>&1
@@ -184,7 +184,20 @@ jobs:
   docker-publish:
     needs: [release-ref, go, opencode-plugin, docker-check]
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    name: docker publish (${{ matrix.objstore_tags || 'base' }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: ""
+            objstore_tags: ""
+          - suffix: "-s3"
+            objstore_tags: "s3"
+          - suffix: "-gcs"
+            objstore_tags: "gcs"
+          - suffix: "-az"
+            objstore_tags: "azure"
     permissions:
       contents: read
       packages: write
@@ -205,10 +218,11 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/mrchypark/beesuh:${{ needs.release-ref.outputs.tag }}
+          build-args: RHIZA_OBJSTORE_TAGS=${{ matrix.objstore_tags }}
+          tags: ghcr.io/mrchypark/beesuh:${{ needs.release-ref.outputs.tag }}${{ matrix.suffix }}
           labels: org.opencontainers.image.source=https://github.com/mrchypark/beesuh
-          cache-from: type=gha,scope=beesuh-build
-          cache-to: type=gha,mode=max,scope=beesuh-build
+          cache-from: type=gha,scope=beesuh-build-${{ matrix.objstore_tags || 'base' }}
+          cache-to: type=gha,mode=max,scope=beesuh-build-${{ matrix.objstore_tags || 'base' }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -230,7 +244,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: published-image-smoke-logs
+          name: published-image-smoke-logs-${{ matrix.objstore_tags || 'base' }}
           path: |
             ${{ runner.temp }}/beesuh-smoke.*/*.log
             ${{ runner.temp }}/beesuh-smoke.*/logs/*.log

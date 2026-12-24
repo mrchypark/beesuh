@@ -3,7 +3,7 @@ module github.com/mrchypark/beesuh
 go 1.27.5
 
 require (
-	github.com/mrchypark/rhiza v0.49.1
+	github.com/mrchypark/rhiza v0.51.1
 	github.com/ncruces/go-sqlite3 v0.39.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	golang.org/x/net v0.65.0

@@ -25,7 +25,7 @@ native 런타임에서 별도로 관리합니다.
   사용할 수 없습니다. 두 모드 모두 대화 요청에 `Prefer: respond-async`를
   지정할 수 있습니다.
 
-## Rhiza v0.49.1: Embedded writer와 복구 경계
+## Rhiza v0.51.1: Embedded writer와 복구 경계
 
 현재 관리형 예제는 최상위 `WriterImage`/`Service`/`Policy` 필드와 `automaticRecovery: "OFF"` 구성을 사용합니다(제거된 `EmbeddedRuntime`, `GuardOnly`, `SQLSecret` 필드는 사용하지 마세요).
 아래 인계는 **기존 클러스터의 SQL 이력이 이어질 때만** 적용합니다.

@@ -1,4 +1,4 @@
-# Disposable embedded writer recovery drill (v0.49.1)
+# Disposable embedded writer recovery drill (v0.51.1)
 
 See the historical [Kiri drill evidence (v0.38.0)](../../../../docs/kiri-beesuh-guardonly-2026-12-15.md).
 Use the [manual drill](../../README.md#embedded-writer-disposable-manual-drill)
@@ -12,11 +12,11 @@ accounts in the same fresh namespace, and existing Node get and self-review
 permissions (host SelfSubjectReview and SelfSubjectAccessReview, operator
 SelfSubjectAccessReview). Pin both the official operator and `InitImage` in
 `profile.template.json` (replacing `REPLACE_WITH_RHIZA_OPERATOR_IMAGE_BY_DIGEST`)
-to the exact verified v0.49.1 digest. Check the running image, not just its tag.
+to the exact verified v0.51.1 digest. Check the running image, not just its tag.
 Mount the disposable S3 CA on the operator as well as on Beesuh and set
-`SSL_CERT_FILE` to that file. The v0.49.1 CR rejects `imagePullPolicy`;
+`SSL_CERT_FILE` to that file. The v0.51.1 CR rejects `imagePullPolicy`;
 preload the exact digest for the generated IfNotPresent Pods.
-rbac.yaml supplements base RBAC with the namespaced v0.49.1 guard roles and the
+rbac.yaml supplements base RBAC with the namespaced v0.51.1 guard roles and the
 cluster-scoped `rhiza-guard-host-self-review` ClusterRole/ClusterRoleBinding
 (for SelfSubjectReview and SelfSubjectAccessReview); no SQL Secret grant is added. Confirm actual subject names.
 

@@ -172,5 +172,3 @@ func TestOrganizationConnectionCapacityIsIndependent(t *testing.T) {
 		}
 	}
 }
-
-

@@ -32,7 +32,12 @@ var managedPendingMigration = managedsql.Migration{Version: 3, Name: "managed-ru
 }}
 
 func managedMigrations() []managedsql.Migration {
-	all := append(storageMigrations(), managedInboxMigration, managedPendingMigration)
+	all := []managedsql.Migration{
+		coreSchemaMigration(),
+		managedInboxMigration,
+		managedPendingMigration,
+		longRunningKernelMigration(4),
+	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Version < all[j].Version })
 	return all
 }

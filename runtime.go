@@ -277,8 +277,8 @@ func openRuntime(ctx context.Context, opts Options, db runtimeDB) (*Runtime, err
 	return r, nil
 }
 
-func storageMigrations() []rhiza.Migration {
-	return []rhiza.Migration{{
+func coreSchemaMigration() rhiza.Migration {
+	return rhiza.Migration{
 		Version: 1,
 		Name:    "core-schema",
 		Statements: []rhiza.SQLStatement{
@@ -304,8 +304,12 @@ func storageMigrations() []rhiza.Migration {
 			{SQL: `CREATE TABLE tool_approvals (workspace TEXT NOT NULL, request_id TEXT NOT NULL, call_id TEXT NOT NULL, effect_key TEXT NOT NULL, tool_name TEXT NOT NULL, args_sha256 TEXT NOT NULL, status TEXT NOT NULL, approver TEXT NOT NULL DEFAULT '', decided_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(workspace,request_id,call_id))`},
 			{SQL: `CREATE INDEX tool_approvals_status ON tool_approvals(workspace,status)`},
 		},
-	}, {
-		Version: 2,
+	}
+}
+
+func longRunningKernelMigration(version int64) rhiza.Migration {
+	return rhiza.Migration{
+		Version: version,
 		Name:    "long-running-agent-kernel",
 		Statements: []rhiza.SQLStatement{
 			{SQL: `CREATE TABLE agent_tasks_v2 (workspace TEXT NOT NULL, request_id TEXT NOT NULL, principal TEXT NOT NULL, request TEXT NOT NULL CHECK(length(request) <= 65536), input_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','running','blocked','awaiting_approval')), failure_category TEXT NOT NULL DEFAULT '' CHECK(length(failure_category) <= 64), enqueued_at INTEGER NOT NULL, PRIMARY KEY(workspace,request_id))`},
@@ -318,7 +322,11 @@ func storageMigrations() []rhiza.Migration {
 			{SQL: `CREATE INDEX run_archives_workspace ON run_archives(workspace,archived_at)`},
 			{SQL: `CREATE TABLE workspace_token_usage (workspace TEXT NOT NULL, period_kind TEXT NOT NULL, period_key TEXT NOT NULL, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(workspace,period_kind,period_key))`},
 		},
-	}}
+	}
+}
+
+func storageMigrations() []rhiza.Migration {
+	return []rhiza.Migration{coreSchemaMigration(), longRunningKernelMigration(2)}
 }
 
 func waitStorageReady(ctx context.Context, db *rhiza.DB) error {

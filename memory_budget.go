@@ -11,6 +11,7 @@ type memoryRecallItem struct {
 	Name          string `json:"name"`
 	Content       string `json:"content"`
 	SourceRequest string `json:"source_request"`
+	Scope         string `json:"scope,omitempty"`
 }
 
 func memoryRecallItemFits(item memoryRecallItem) bool {

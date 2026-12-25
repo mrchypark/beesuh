@@ -25,6 +25,7 @@ type serviceConfig struct {
 	Issuer           string   `json:"issuer"`
 	IntrospectionURL string   `json:"introspection_url"`
 	UserInfoURL      string   `json:"userinfo_url"`
+	DelegatedAuthURL string   `json:"delegated_auth_url,omitempty"`
 	ClientID         string   `json:"client_id"`
 	ClientSecretFile string   `json:"client_secret_file"`
 	Audience         string   `json:"audience"`
@@ -52,7 +53,7 @@ func loadService(filename string) (*serviceConfig, error) {
 	}
 	defer f.Close()
 	var s serviceConfig
-	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
+	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
 		return nil, errors.New("invalid OAuth service configuration")
 	}
 	s.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: noServiceRedirect}
@@ -294,6 +295,41 @@ func (s *serviceConfig) authorize(ctx context.Context, p beesuh.Principal) error
 	}
 	return nil
 }
+func (s *serviceConfig) prepareAsync(ctx context.Context, p beesuh.Principal) (context.Context, error) {
+	if s.DelegatedAuthURL == "" {
+		return nil, auth.ErrUnavailable
+	}
+	// Standalone OIDC service mode verifies personal principals only.
+	if p.OrganizationID != "" || p.AgentInstanceID != "" {
+		return nil, beesuh.ErrForbidden
+	}
+	form := url.Values{
+		"grant_type":   {"urn:ietf:params:oauth:grant-type:delegated-agent"},
+		"user_id":      {p.UserID},
+		"workspace_id": {p.WorkspaceID},
+		"audience":     {s.Audience},
+		"scope":        {strings.Join(s.RequiredScopes, " ")},
+	}
+	var resp struct {
+		AccessToken string `json:"access_token"`
+		TokenType   string `json:"token_type"`
+	}
+	if err := s.oauth(ctx, s.DelegatedAuthURL, form, "", &resp); err != nil {
+		return nil, err
+	}
+	if !validBearer(resp.AccessToken) || (resp.TokenType != "" && !strings.EqualFold(resp.TokenType, "Bearer")) {
+		return nil, beesuh.ErrUnauthenticated
+	}
+	verified, _, err := s.verifyHuman(ctx, resp.AccessToken)
+	if err != nil {
+		return nil, err
+	}
+	if verified != p {
+		return nil, beesuh.ErrForbidden
+	}
+	return context.WithValue(ctx, serviceAccessKey{}, resp.AccessToken), nil
+}
+
 func (s *serviceConfig) configure(o *beesuh.Options) error {
 	if o.Native == nil || o.Native.ToolGateway != nil {
 		return errors.New("service mode requires native providers without operator tool gateway configuration")
@@ -316,7 +352,8 @@ func (s *serviceConfig) configure(o *beesuh.Options) error {
 	o.ResolveCredential = func(context.Context, beesuh.Connection) (beesuh.Credential, error) {
 		return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
 	}
-	// PrepareAsync stays unset: the human bearer is request-scoped and cannot
-	// authorize execution after a restart.
+	if s.DelegatedAuthURL != "" {
+		o.PrepareAsync = s.prepareAsync
+	}
 	return nil
 }

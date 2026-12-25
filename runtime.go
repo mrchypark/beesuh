@@ -62,8 +62,15 @@ type Options struct {
 	// multi-voter operation. The Beesuh data directory remains authoritative.
 	Storage                   *rhiza.Config
 	MaxConcurrent, MaxWaiting int
+	// MaxConcurrentPerWorkspace optionally caps how many async tasks a single
+	// workspace may run simultaneously inside the worker pool. Zero leaves it
+	// bounded only by MaxConcurrent.
+	MaxConcurrentPerWorkspace int
 	Timeout                   time.Duration
 	Capacity                  CapacityLimits
+	// TokenQuota optionally bounds per-workspace daily and monthly token usage.
+	// Zero fields mean unlimited.
+	TokenQuota TokenQuotaLimits
 }
 
 type Request struct {
@@ -186,8 +193,11 @@ func openRuntime(ctx context.Context, opts Options, db runtimeDB) (*Runtime, err
 		return nil, errors.New("beesuh: named tool gateway targets require service mode")
 	}
 
-	if (direct && opts.DataDir == "") || strings.TrimSpace(opts.BackendID) == "" || len(opts.BackendID) > 256 || opts.MaxConcurrent < 1 || opts.MaxWaiting < 0 || opts.MaxConcurrent > 1024 || opts.MaxWaiting > 10000 {
+	if (direct && opts.DataDir == "") || strings.TrimSpace(opts.BackendID) == "" || len(opts.BackendID) > 256 || opts.MaxConcurrent < 1 || opts.MaxWaiting < 0 || opts.MaxConcurrent > 1024 || opts.MaxWaiting > 10000 || opts.MaxConcurrentPerWorkspace < 0 || opts.MaxConcurrentPerWorkspace > opts.MaxConcurrent {
 		return nil, errors.New("beesuh: data directory, backend identity and bounded positive concurrency are required")
+	}
+	if !opts.TokenQuota.valid() {
+		return nil, errors.New("beesuh: token quota limits cannot be negative")
 	}
 	if opts.Timeout == 0 {
 		opts.Timeout = 5 * time.Minute
@@ -293,6 +303,20 @@ func storageMigrations() []rhiza.Migration {
 			{SQL: `CREATE INDEX agent_tasks_queue ON agent_tasks(state,enqueued_at,workspace,request_id)`},
 			{SQL: `CREATE TABLE tool_approvals (workspace TEXT NOT NULL, request_id TEXT NOT NULL, call_id TEXT NOT NULL, effect_key TEXT NOT NULL, tool_name TEXT NOT NULL, args_sha256 TEXT NOT NULL, status TEXT NOT NULL, approver TEXT NOT NULL DEFAULT '', decided_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(workspace,request_id,call_id))`},
 			{SQL: `CREATE INDEX tool_approvals_status ON tool_approvals(workspace,status)`},
+		},
+	}, {
+		Version: 2,
+		Name:    "long-running-agent-kernel",
+		Statements: []rhiza.SQLStatement{
+			{SQL: `CREATE TABLE agent_tasks_v2 (workspace TEXT NOT NULL, request_id TEXT NOT NULL, principal TEXT NOT NULL, request TEXT NOT NULL CHECK(length(request) <= 65536), input_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','running','blocked','awaiting_approval')), failure_category TEXT NOT NULL DEFAULT '' CHECK(length(failure_category) <= 64), enqueued_at INTEGER NOT NULL, PRIMARY KEY(workspace,request_id))`},
+			{SQL: `INSERT INTO agent_tasks_v2(workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at) SELECT workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at FROM agent_tasks`},
+			{SQL: `DROP TABLE agent_tasks`},
+			{SQL: `ALTER TABLE agent_tasks_v2 RENAME TO agent_tasks`},
+			{SQL: `CREATE INDEX agent_tasks_queue ON agent_tasks(state,enqueued_at,workspace,request_id)`},
+			{SQL: `CREATE TABLE session_summaries (workspace TEXT NOT NULL, session_key TEXT NOT NULL, summary TEXT NOT NULL, last_request_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(workspace,session_key))`},
+			{SQL: `CREATE TABLE run_archives (id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL, artifact_uri TEXT NOT NULL, artifact_sha256 TEXT NOT NULL, run_count INTEGER NOT NULL, archived_at INTEGER NOT NULL)`},
+			{SQL: `CREATE INDEX run_archives_workspace ON run_archives(workspace,archived_at)`},
+			{SQL: `CREATE TABLE workspace_token_usage (workspace TEXT NOT NULL, period_kind TEXT NOT NULL, period_key TEXT NOT NULL, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(workspace,period_kind,period_key))`},
 		},
 	}}
 }
@@ -672,6 +696,9 @@ func validateRequest(req Request) error {
 		if strings.TrimSpace(id) == "" || len(id) > 256 || strings.ContainsRune(id, 0) {
 			return errors.New("beesuh: identities must be nonempty, at most 256 bytes, without NUL")
 		}
+	}
+	if req.SessionKey == WorkspaceMemorySessionKey {
+		return errors.New("beesuh: session_key cannot use reserved workspace memory namespace")
 	}
 	if req.Timeout < 0 || strings.TrimSpace(req.Prompt.Text) == "" {
 		return errors.New("beesuh: prompt text required; negative timeout unsupported")

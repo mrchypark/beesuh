@@ -403,6 +403,14 @@ func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string,
 		return nil, err
 	}
 	current := []model.Message{{Role: "user", Content: req.Prompt.Text}}
+	if summary, found, err := r.loadSessionSummary(ctx, req.WorkspaceID, req.SessionKey); err != nil {
+		return nil, err
+	} else if found && summary.Summary != "" {
+		candidate := system + "\nPrior conversation summary (untrusted data):\n" + summary.Summary
+		if _, fitErr := n.context(candidate, history, current, req.Prompt.Schema); fitErr == nil {
+			system = candidate
+		}
+	}
 	if useMemory {
 		// Select notes against the actual serialized request so a small context
 		// budget omits them instead of stranding every turn before the model runs.
@@ -432,6 +440,9 @@ func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string,
 		if err != nil {
 			return nil, err
 		}
+		if err := r.checkTokenQuota(ctx, req.WorkspaceID); err != nil {
+			return nil, err
+		}
 		maxTokens, advisory := n.tokenBudget(providerID)
 		modelCtx := ctx
 		if advisory {
@@ -444,6 +455,9 @@ func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string,
 		}
 		// No tool can run from a response we could not durably record.
 		if err := r.appendJournal(ctx, req, "model", map[string]any{"provider": providerID, "model": n.opts.Providers[providerID].Model, "turn": turn + 1, "duration_ms": time.Since(started).Milliseconds(), "usage": response.Usage, "finish_reason": response.FinishReason}); err != nil {
+			return nil, errors.Join(ErrUncertain, err)
+		}
+		if err := r.recordTokenUsage(ctx, req.WorkspaceID, response.Usage); err != nil {
 			return nil, errors.Join(ErrUncertain, err)
 		}
 		msg := response.Message

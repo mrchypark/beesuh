@@ -146,6 +146,12 @@ func (h handler) chat(w http.ResponseWriter, r *http.Request) {
 
 func (h handler) enqueue(w http.ResponseWriter, r *http.Request, req beesuh.Request) {
 	out, err := h.runtime.Enqueue(r.Context(), req)
+	if errors.Is(err, beesuh.ErrAwaitingApproval) {
+		w.Header().Set("Preference-Applied", "respond-async")
+		w.Header().Set("Location", "/v1/runs/"+url.PathEscape(req.RequestID)+"?"+url.Values{"workspace_id": {req.WorkspaceID}}.Encode())
+		h.writeJSON(w, http.StatusAccepted, out)
+		return
+	}
 	if err != nil {
 		if out.State == "" {
 			out.State = "failed"

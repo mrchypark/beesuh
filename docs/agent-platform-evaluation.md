@@ -88,3 +88,17 @@ provider별 capability/readiness 구분, provider session과 서비스 session�
 기본 Runner의 무재시도 설정과 profile 격리가 해결되지 않으면 외부 효과가 있는 경로에는
 진입하지 않는다. 분산 플랫폼 채택은 별도로 queue/lease/recovery 수요와 운영 비용이 확인될 때
 검토한다. 높은 에이전트 수를 내세운 README만으로 성능·안전성 통과를 판단하지 않는다.
+
+---
+
+## 개인별 장기 실행 에이전트 기준 `zeroclaw` / `zerostack` 평가 (2026-12-25)
+
+사내 구성원(50명~5,000명 규모)에게 개인별 장기 실행 에이전트를 제공하는 아키텍처를 기준으로
+`zeroclaw-labs/zeroclaw`와 `gi-dellav/zerostack`의 도입 여부를 검토했다.
+
+- **`zeroclaw` (도입 비추천)**: 단일 머신·단일 사용자 전제의 올인원 비서 런타임으로, 사내
+  플랫폼의 인증·권한·채팅방·오케스트레이션·기억 계층 및 Beesuh의 선기록 `uncertain_effects`
+  펜싱 계약과 정면으로 겹친다. 직원 1명당 상주 프로세스/PVC를 두는 대신 Beesuh 멀티테넌트
+  커널의 `user_<hash>` 논리 액터(유휴 시 리소스 0, 이벤트/스케줄/승인 시 즉시 기동)와 수평
+  샤딩(`OrganizationID + UserID` 일관성 해싱 기준 500~1,000명당 1 HA 클러스터)으로 운영한다.
+- **zerostack**: 일반 개인 장기 에이전트에는 불필요합니다. 다만 개발자 직군의 에이전트가 `walgit` 기반 다중 파일 수정·테스트 실행을 위임받아야 할 때, `conductor`가 띄우는 일회성 격리 샌드박스 내부의 경량 헤드리스 코딩 워커(~16MB RAM)로만 제한적으로 검토할 수 있습니다. (이 경우에도 외부 시스템 변경과 최종 승인은 반드시 `beesuh`의 `toolgateway/gateway.go`와 `approval.go`가 통제해야 합니다.)

@@ -3,6 +3,7 @@ module github.com/mrchypark/beesuh
 go 1.27.5
 
 require (
+	github.com/klauspost/compress v1.21.0
 	github.com/mrchypark/rhiza v0.54.2
 	github.com/ncruces/go-sqlite3 v0.39.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
@@ -65,7 +66,6 @@ require (
 	github.com/googleapis/enterprise-certificate-proxy v0.3.26 // indirect
 	github.com/googleapis/gax-go/v2 v2.27.1 // indirect
 	github.com/jpillora/backoff v1.1.0 // indirect
-	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/klauspost/crc32 v1.3.0 // indirect
 	github.com/kr/pretty v0.3.1 // indirect

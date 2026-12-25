@@ -108,11 +108,13 @@ type RoomTurn struct {
 	SessionEpoch     int64                `json:"session_epoch,omitempty"`
 	Scope            RoomScope            `json:"scope"`
 	TurnID           string               `json:"turn_id"`
+	MessageID        string               `json:"message_id,omitempty"`
 	ParentMessageID  string               `json:"parent_message_id,omitempty"`
 	SenderUserID     string               `json:"sender_user_id"`
 	SenderName       string               `json:"sender_name,omitempty"`
 	AgentID          string               `json:"agent_id,omitempty"`
 	Text             string               `json:"text"`
+	BodyTruncated    bool                 `json:"body_truncated,omitempty"`
 	Attachments      []beesuh.ArtifactRef `json:"attachments,omitempty"`
 	Async            bool                 `json:"async,omitempty"`
 	Provider         string               `json:"provider,omitempty"`
@@ -136,12 +138,25 @@ type RoomSink interface {
 	PostReply(ctx context.Context, workspaceID, roomID, agentID, parentMessageID string, reply TurnReply) error
 }
 
+// BodyLoader optionally fetches the full untruncated body of a chat message
+// when the chat backend delivers a truncated preview (BodyTruncated == true).
+type BodyLoader interface {
+	LoadFullBody(ctx context.Context, workspaceID, roomID, messageID string) (string, error)
+}
+
 // Bridge translates chat room turns into Beesuh runtime requests and enforces
 // room scope, attachment bounds, session-epoch mapping, and reply sizing.
 type Bridge struct {
-	runtime *beesuh.Runtime
-	cfg     Config
-	sink    RoomSink
+	runtime    *beesuh.Runtime
+	cfg        Config
+	sink       RoomSink
+	bodyLoader BodyLoader
+}
+
+// SetBodyLoader configures an optional BodyLoader used to hydrate truncated
+// message previews before agent execution.
+func (b *Bridge) SetBodyLoader(loader BodyLoader) {
+	b.bodyLoader = loader
 }
 
 // NewBridge validates cfg and constructs a chat room Bridge around rt.
@@ -164,6 +179,21 @@ func (b *Bridge) HandleTurn(ctx context.Context, turn RoomTurn) (TurnReply, erro
 	}
 	if turn.Scope == ScopeExternal && !b.cfg.AllowExternalScope {
 		return TurnReply{}, errors.Join(beesuh.ErrForbidden, errors.New("chatroom: agent invocation is disabled in external rooms"))
+	}
+	if turn.BodyTruncated {
+		if b.bodyLoader == nil {
+			return TurnReply{}, errors.Join(beesuh.ErrInvalidInput, errors.New("chatroom: truncated message body requires a BodyLoader"))
+		}
+		msgID := strings.TrimSpace(turn.MessageID)
+		if msgID == "" {
+			msgID = turn.TurnID
+		}
+		fullBody, err := b.bodyLoader.LoadFullBody(ctx, turn.WorkspaceID, turn.RoomID, msgID)
+		if err != nil {
+			return TurnReply{}, err
+		}
+		turn.Text = fullBody
+		turn.BodyTruncated = false
 	}
 
 	agentID, body := b.resolveAgentAndText(turn)

@@ -72,10 +72,26 @@ func (r *Runtime) CancelRun(ctx context.Context, workspace, request string) (Res
 		return Result{}, err
 	}
 	// A completed result always wins, including a lost completion acknowledgement.
-	if len(rows) != 0 && rows[0][0] != "running" {
+	// Runs paused in awaiting_approval are still cancellable.
+	if len(rows) != 0 && rows[0][0] != "running" && rows[0][0] != "awaiting_approval" {
 		var out Result
 		err := json.Unmarshal([]byte(rows[0][1].(string)), &out)
 		return out, err
+	}
+	if len(rows) != 0 && rows[0][0] == "awaiting_approval" {
+		cancelled := cancelledResult(request)
+		cancelledJSON, _ := json.Marshal(cancelled)
+		now := time.Now().UTC().Unix()
+		err = r.mutate(ctx, []rhiza.SQLStatement{
+			{SQL: `INSERT OR IGNORE INTO run_cancellations(workspace,request_id,recorded_at) VALUES(?,?,?)`, Args: []any{workspace, request, now}},
+			{SQL: `UPDATE runs SET state='cancelled', result=? WHERE workspace=? AND request_id=? AND state='awaiting_approval'`, Args: []any{string(cancelledJSON), workspace, request}},
+			{SQL: `DELETE FROM agent_tasks WHERE workspace=? AND request_id=? AND state!='running'`, Args: []any{workspace, request}},
+			{SQL: `UPDATE tool_approvals SET status='rejected', approver='system:cancelled', decided_at=? WHERE workspace=? AND request_id=? AND status='pending'`, Args: []any{now, workspace, request}},
+		})
+		if err != nil {
+			return Result{}, err
+		}
+		return cancelled, nil
 	}
 	requested, err := r.cancellationRequested(ctx, workspace, request)
 	if err != nil {

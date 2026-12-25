@@ -67,7 +67,7 @@ func failureCategoryFor(err error) string {
 		return FailureOverloaded
 	case errors.Is(err, ErrCapacity):
 		return FailureStorageCapacity
-	case errors.Is(err, auth.ErrRateLimited):
+	case errors.Is(err, auth.ErrRateLimited), errors.Is(err, ErrQuotaExceeded):
 		return FailureRateLimited
 	case errors.Is(err, auth.ErrUnavailable):
 		return FailureServiceUnavailable

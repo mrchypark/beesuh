@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/mrchypark/rhiza"
@@ -56,12 +57,53 @@ func (r *Runtime) checkToolApproval(ctx context.Context, req Request, callID, ef
 		}
 		switch status {
 		case "approved":
+			// Atomically consume the approval so one human decision authorizes
+			// at most one tool execution.
+			if err := r.mutate(ctx, []rhiza.SQLStatement{{
+				SQL:                  `UPDATE tool_approvals SET status='consumed' WHERE workspace=? AND request_id=? AND call_id=? AND status='approved'`,
+				Args:                 []any{req.WorkspaceID, req.RequestID, callID},
+				ExpectedRowsAffected: one(),
+			}}); err != nil {
+				return errors.Join(ErrConflict, errors.New("beesuh: tool approval already consumed"))
+			}
 			return nil
 		case "rejected":
 			return errors.Join(ErrForbidden, errors.New("beesuh: tool call was rejected"))
+		case "consumed":
+			// Already consumed by a prior execution; require a fresh approval.
 		default:
 			return &AwaitingApprovalError{Approval: ToolApproval{
 				WorkspaceID: req.WorkspaceID, RequestID: req.RequestID, CallID: callID,
+				EffectKey: effectKey, ToolName: toolName, ArgsSHA256: argsHash, Status: "pending",
+			}}
+		}
+	}
+	// Real LLM providers generate fresh random tool_call IDs when a paused
+	// request resumes. Match and atomically consume one existing approval for
+	// the exact same (workspace, request_id, tool_name, args_sha256) so
+	// resumption does not loop forever while still authorizing at most one
+	// external mutation per human approval.
+	priorRows, err := r.query(ctx, `SELECT call_id, status FROM tool_approvals WHERE workspace=? AND request_id=? AND tool_name=? AND args_sha256=? AND status IN ('approved','pending','rejected') ORDER BY decided_at DESC LIMIT 1`, req.WorkspaceID, req.RequestID, toolName, argsHash)
+	if err != nil {
+		return err
+	}
+	if len(priorRows) > 0 {
+		priorCallID := stringVal(priorRows[0][0])
+		switch stringVal(priorRows[0][1]) {
+		case "approved":
+			if err := r.mutate(ctx, []rhiza.SQLStatement{{
+				SQL:                  `UPDATE tool_approvals SET status='consumed' WHERE workspace=? AND request_id=? AND call_id=? AND status='approved'`,
+				Args:                 []any{req.WorkspaceID, req.RequestID, priorCallID},
+				ExpectedRowsAffected: one(),
+			}}); err != nil {
+				return errors.Join(ErrConflict, errors.New("beesuh: tool approval already consumed"))
+			}
+			return nil
+		case "rejected":
+			return errors.Join(ErrForbidden, errors.New("beesuh: tool call was rejected"))
+		case "pending":
+			return &AwaitingApprovalError{Approval: ToolApproval{
+				WorkspaceID: req.WorkspaceID, RequestID: req.RequestID, CallID: priorCallID,
 				EffectKey: effectKey, ToolName: toolName, ArgsSHA256: argsHash, Status: "pending",
 			}}
 		}
@@ -91,6 +133,17 @@ func canonicalArgsSHA256(raw json.RawMessage) string {
 
 // ListPendingApprovals returns all pending HITL tool approvals for a workspace.
 func (r *Runtime) ListPendingApprovals(ctx context.Context, workspace string) ([]ToolApproval, error) {
+	if err := rejectResolverReentry(ctx); err != nil {
+		return nil, err
+	}
+	r.life.RLock()
+	defer r.life.RUnlock()
+	if r.closed {
+		return nil, ErrClosed
+	}
+	if err := validIdentity(workspace); err != nil {
+		return nil, ErrInvalidInput
+	}
 	if r.opts.RequireIdentity {
 		var err error
 		workspace, err = r.scopedWorkspace(ctx, workspace)
@@ -98,7 +151,11 @@ func (r *Runtime) ListPendingApprovals(ctx context.Context, workspace string) ([
 			return nil, err
 		}
 	}
-	rows, err := r.query(ctx, `SELECT workspace,request_id,call_id,effect_key,tool_name,args_sha256,status,approver,decided_at FROM tool_approvals WHERE workspace=? AND status='pending' ORDER BY request_id, call_id LIMIT 128`, workspace)
+	rows, err := r.query(ctx, `SELECT a.workspace,a.request_id,a.call_id,a.effect_key,a.tool_name,a.args_sha256,a.status,a.approver,a.decided_at
+FROM tool_approvals a
+WHERE a.workspace=? AND a.status='pending'
+  AND EXISTS (SELECT 1 FROM runs r WHERE r.workspace=a.workspace AND r.request_id=a.request_id AND r.state='awaiting_approval')
+ORDER BY a.request_id, a.call_id LIMIT 128`, workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +181,17 @@ func (r *Runtime) ListPendingApprovals(ctx context.Context, workspace string) ([
 // awaiting_approval is cleared so the caller or async worker can resume it with
 // the same (workspace, request_id).
 func (r *Runtime) DecideToolApproval(ctx context.Context, workspace, requestID, callID, argsSHA256, approver string, approve bool) (ToolApproval, error) {
+	if err := rejectResolverReentry(ctx); err != nil {
+		return ToolApproval{}, err
+	}
+	r.life.RLock()
+	defer r.life.RUnlock()
+	if r.closed {
+		return ToolApproval{}, ErrClosed
+	}
+	if err := validIdentity(workspace, requestID, callID); err != nil {
+		return ToolApproval{}, ErrInvalidInput
+	}
 	if r.opts.RequireIdentity {
 		var err error
 		workspace, err = r.scopedWorkspace(ctx, workspace)
@@ -133,6 +201,14 @@ func (r *Runtime) DecideToolApproval(ctx context.Context, workspace, requestID, 
 	}
 	if !validHexSHA256(argsSHA256) || approver == "" || len(approver) > 256 {
 		return ToolApproval{}, ErrInvalidInput
+	}
+	if err := r.CheckManagedOwner(ctx); err != nil {
+		return ToolApproval{}, err
+	}
+	if cancelled, err := r.cancellationRequested(ctx, workspace, requestID); err != nil {
+		return ToolApproval{}, err
+	} else if cancelled {
+		return ToolApproval{}, errors.Join(ErrConflict, errors.New("beesuh: run has been cancelled"))
 	}
 	rows, err := r.query(ctx, `SELECT effect_key,tool_name,args_sha256,status FROM tool_approvals WHERE workspace=? AND request_id=? AND call_id=?`, workspace, requestID, callID)
 	if err != nil {
@@ -157,25 +233,48 @@ func (r *Runtime) DecideToolApproval(ctx context.Context, workspace, requestID, 
 	}
 	now := time.Now().UTC().Unix()
 	stmts := []rhiza.SQLStatement{{
-		SQL:                  `UPDATE tool_approvals SET status=?, approver=?, decided_at=? WHERE workspace=? AND request_id=? AND call_id=? AND status='pending' AND args_sha256=?`,
-		Args:                 []any{nextStatus, approver, now, workspace, requestID, callID, argsSHA256},
+		SQL: `UPDATE tool_approvals SET status=?, approver=?, decided_at=?
+WHERE workspace=? AND request_id=? AND call_id=? AND status='pending' AND args_sha256=?
+  AND EXISTS (SELECT 1 FROM runs WHERE workspace=? AND request_id=? AND state='awaiting_approval')`,
+		Args:                 []any{nextStatus, approver, now, workspace, requestID, callID, argsSHA256, workspace, requestID},
 		ExpectedRowsAffected: one(),
 	}}
 	if approve {
-		// Allow the paused run to resume cleanly with the exact same request_id.
-		stmts = append(stmts, rhiza.SQLStatement{
-			SQL:  `DELETE FROM runs WHERE workspace=? AND request_id=? AND state='awaiting_approval'`,
-			Args: []any{workspace, requestID},
-		})
+		// Clear the paused run and its partial journal entries so the resumed
+		// attempt produces a clean, valid message transcript without orphaned
+		// assistant tool_calls, and automatically re-queue any parked async task.
+		stmts = append(stmts,
+			rhiza.SQLStatement{
+				SQL:  `DELETE FROM journal WHERE workspace=? AND request_id=? AND EXISTS (SELECT 1 FROM runs WHERE workspace=? AND request_id=? AND state='awaiting_approval')`,
+				Args: []any{workspace, requestID, workspace, requestID},
+			},
+			rhiza.SQLStatement{
+				SQL:  `DELETE FROM runs WHERE workspace=? AND request_id=? AND state='awaiting_approval'`,
+				Args: []any{workspace, requestID},
+			},
+			rhiza.SQLStatement{
+				SQL:  `UPDATE agent_tasks SET state='queued' WHERE workspace=? AND request_id=? AND state='awaiting_approval'`,
+				Args: []any{workspace, requestID},
+			},
+		)
 	} else {
 		cancelledJSON, _ := json.Marshal(Result{RequestID: requestID, State: "cancelled"})
-		stmts = append(stmts, rhiza.SQLStatement{
-			SQL:  `UPDATE runs SET state='cancelled', result=? WHERE workspace=? AND request_id=? AND state='awaiting_approval'`,
-			Args: []any{string(cancelledJSON), workspace, requestID},
-		})
+		stmts = append(stmts,
+			rhiza.SQLStatement{
+				SQL:  `UPDATE runs SET state='cancelled', result=? WHERE workspace=? AND request_id=? AND state='awaiting_approval'`,
+				Args: []any{string(cancelledJSON), workspace, requestID},
+			},
+			rhiza.SQLStatement{
+				SQL:  `DELETE FROM agent_tasks WHERE workspace=? AND request_id=? AND state='awaiting_approval'`,
+				Args: []any{workspace, requestID},
+			},
+		)
 	}
 	if err := r.mutate(ctx, stmts); err != nil {
 		return ToolApproval{}, err
+	}
+	if approve {
+		r.wakeAgentWorker()
 	}
 	return ToolApproval{
 		WorkspaceID: workspace, RequestID: requestID, CallID: callID,
@@ -194,6 +293,12 @@ func int64Val(v any) int64 {
 	case int64:
 		return n
 	case float64:
+		if math.IsNaN(n) || n <= float64(math.MinInt64) {
+			return 0
+		}
+		if n >= float64(math.MaxInt64) {
+			return math.MaxInt64
+		}
 		return int64(n)
 	case int:
 		return int64(n)

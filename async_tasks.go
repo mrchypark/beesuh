@@ -120,8 +120,8 @@ func (r *Runtime) Enqueue(ctx context.Context, req Request) (Result, error) {
 
 	err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: `INSERT INTO agent_tasks(workspace,request_id,principal,request,input_hash,state,enqueued_at)
 SELECT ?,?,?,?,?,'queued',?
-WHERE (SELECT COUNT(*) FROM runs WHERE workspace=?) + (SELECT COUNT(*) FROM capacity_run_reservations WHERE workspace=?) + (SELECT COUNT(*) FROM agent_tasks WHERE workspace=?) < ?
-  AND (SELECT COUNT(*) FROM runs) + (SELECT COUNT(*) FROM capacity_run_reservations) + (SELECT COUNT(*) FROM agent_tasks) < ?`, Args: []any{
+WHERE (SELECT COUNT(*) FROM runs WHERE workspace=?) + (SELECT COUNT(*) FROM capacity_run_reservations WHERE workspace=?) + (SELECT COUNT(*) FROM agent_tasks WHERE workspace=? AND state<>'awaiting_approval') < ?
+  AND (SELECT COUNT(*) FROM runs) + (SELECT COUNT(*) FROM capacity_run_reservations) + (SELECT COUNT(*) FROM agent_tasks WHERE state<>'awaiting_approval') < ?`, Args: []any{
 		prepared.WorkspaceID, prepared.RequestID, principalJSON, payload, hash, time.Now().UnixNano(),
 		prepared.WorkspaceID, prepared.WorkspaceID, prepared.WorkspaceID, r.capacity.RunsPerWorkspace,
 		r.capacity.RunsGlobal,
@@ -140,7 +140,7 @@ WHERE (SELECT COUNT(*) FROM runs WHERE workspace=?) + (SELECT COUNT(*) FROM capa
 }
 
 func (r *Runtime) agentTaskCapacityError(ctx context.Context, workspace string) error {
-	rows, err := r.query(ctx, "SELECT (SELECT COUNT(*) FROM runs WHERE workspace=?) + (SELECT COUNT(*) FROM capacity_run_reservations WHERE workspace=?) + (SELECT COUNT(*) FROM agent_tasks WHERE workspace=?), (SELECT COUNT(*) FROM runs) + (SELECT COUNT(*) FROM capacity_run_reservations) + (SELECT COUNT(*) FROM agent_tasks)", workspace, workspace, workspace)
+	rows, err := r.query(ctx, "SELECT (SELECT COUNT(*) FROM runs WHERE workspace=?) + (SELECT COUNT(*) FROM capacity_run_reservations WHERE workspace=?) + (SELECT COUNT(*) FROM agent_tasks WHERE workspace=? AND state<>'awaiting_approval'), (SELECT COUNT(*) FROM runs) + (SELECT COUNT(*) FROM capacity_run_reservations) + (SELECT COUNT(*) FROM agent_tasks WHERE state<>'awaiting_approval')", workspace, workspace, workspace)
 	if err == nil && len(rows) == 1 {
 		perWorkspace, _ := rows[0][0].(int64)
 		global, _ := rows[0][1].(int64)
@@ -192,6 +192,8 @@ func (r *Runtime) previousAgentTask(ctx context.Context, req Request, hash strin
 	switch task.state {
 	case "queued", "running":
 		return Result{RequestID: req.RequestID, State: task.state}, true, nil
+	case "awaiting_approval":
+		return Result{RequestID: req.RequestID, State: "awaiting_approval"}, true, ErrAwaitingApproval
 	case "blocked":
 		message := PublicFailureMessage(task.failureCategory)
 		return Result{RequestID: req.RequestID, State: "blocked", FailureCategory: task.failureCategory, Error: message}, true, replayFailure(task.failureCategory, message)
@@ -367,8 +369,14 @@ func (r *Runtime) reconcileAgentTasks(ctx context.Context) error {
 		return err
 	}
 	return r.mutate(ctx, []rhiza.SQLStatement{
-		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`},
+		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state <> 'awaiting_approval')`},
 		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM run_cancellations WHERE run_cancellations.workspace=agent_tasks.workspace AND run_cancellations.request_id=agent_tasks.request_id)`},
+		// Recover tasks whose worker crashed after runs.state='awaiting_approval'
+		// was committed but before finishAgentTask parked agent_tasks.
+		{SQL: `UPDATE agent_tasks SET state='awaiting_approval'
+WHERE state='running'
+  AND EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state='awaiting_approval')
+  AND EXISTS (SELECT 1 FROM tool_approvals WHERE tool_approvals.workspace=agent_tasks.workspace AND tool_approvals.request_id=agent_tasks.request_id AND tool_approvals.status='pending')`},
 		r.interruptedAgentTask(),
 	})
 }
@@ -387,11 +395,13 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 	}
 	defer stopWatch()
 	maxWorkers := max(1, r.opts.MaxConcurrent)
+	maxPerWorkspace := r.opts.MaxConcurrentPerWorkspace
 	sem := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	var inFlightMu sync.Mutex
 	inFlightSessions := map[string]bool{}
+	inFlightByWorkspace := map[string]int{}
 	inFlightCount := 0
 	for {
 		for ctx.Err() == nil {
@@ -405,10 +415,19 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 			for k := range inFlightSessions {
 				busy[k] = true
 			}
+			var busyWorkspaces map[string]bool
+			if maxPerWorkspace > 0 {
+				busyWorkspaces = make(map[string]bool, len(inFlightByWorkspace))
+				for ws, count := range inFlightByWorkspace {
+					if count >= maxPerWorkspace {
+						busyWorkspaces[ws] = true
+					}
+				}
+			}
 			idle := inFlightCount == 0
 			inFlightMu.Unlock()
 
-			task, sessionKey, found, err := r.claimAgentTaskFor(ctx, busy, idle)
+			task, sessionKey, found, err := r.claimAgentTaskWithLimits(ctx, busy, busyWorkspaces, idle)
 			if err != nil {
 				<-sem
 				if ctx.Err() == nil {
@@ -422,6 +441,7 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 			}
 			inFlightMu.Lock()
 			inFlightSessions[sessionKey] = true
+			inFlightByWorkspace[task.workspace]++
 			inFlightCount++
 			inFlightMu.Unlock()
 			wg.Add(1)
@@ -430,6 +450,11 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 				defer func() {
 					inFlightMu.Lock()
 					delete(inFlightSessions, sk)
+					if n := inFlightByWorkspace[t.workspace] - 1; n <= 0 {
+						delete(inFlightByWorkspace, t.workspace)
+					} else {
+						inFlightByWorkspace[t.workspace] = n
+					}
 					inFlightCount--
 					inFlightMu.Unlock()
 					<-sem
@@ -453,6 +478,10 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 }
 
 func (r *Runtime) claimAgentTaskFor(ctx context.Context, busySessions map[string]bool, noLocalInFlight bool) (agentTask, string, bool, error) {
+	return r.claimAgentTaskWithLimits(ctx, busySessions, nil, noLocalInFlight)
+}
+
+func (r *Runtime) claimAgentTaskWithLimits(ctx context.Context, busySessions, busyWorkspaces map[string]bool, noLocalInFlight bool) (agentTask, string, bool, error) {
 	if err := r.CheckManagedOwner(ctx); err != nil {
 		return agentTask{}, "", false, err
 	}
@@ -467,7 +496,7 @@ func (r *Runtime) claimAgentTaskFor(ctx context.Context, busySessions map[string
 	r.cancelMu.Lock()
 	defer r.cancelMu.Unlock()
 	cleanupStmts := []rhiza.SQLStatement{
-		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`},
+		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state <> 'awaiting_approval')`},
 	}
 	if noLocalInFlight {
 		cleanupStmts = append(cleanupStmts, r.interruptedAgentTask())
@@ -475,7 +504,7 @@ func (r *Runtime) claimAgentTaskFor(ctx context.Context, busySessions map[string
 	if err := r.mutate(ctx, cleanupStmts); err != nil {
 		return agentTask{}, "", false, err
 	}
-	rows, err := r.query(ctx, `SELECT workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at FROM agent_tasks WHERE state='queued' ORDER BY enqueued_at,workspace,request_id LIMIT 32`)
+	rows, err := r.query(ctx, `SELECT workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at FROM agent_tasks WHERE state='queued' ORDER BY enqueued_at,workspace,request_id LIMIT 128`)
 	if err != nil || len(rows) == 0 {
 		return agentTask{}, "", false, err
 	}
@@ -483,6 +512,9 @@ func (r *Runtime) claimAgentTaskFor(ctx context.Context, busySessions map[string
 		task, err := taskFromRow(row)
 		if err != nil {
 			return agentTask{}, "", false, err
+		}
+		if busyWorkspaces[task.workspace] {
+			continue
 		}
 		sk := task.workspace + "\x00" + task.requestID
 		if decoded, decErr := decodeAgentTask(task.request); decErr == nil {
@@ -560,9 +592,59 @@ func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
 func (r *Runtime) finishAgentTask(ctx context.Context, task agentTask, runErr error) {
 	cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	rows, err := r.query(cleanup, `SELECT 1 FROM runs WHERE workspace=? AND request_id=?`, task.workspace, task.requestID)
+	rows, err := r.query(cleanup, `SELECT state FROM runs WHERE workspace=? AND request_id=?`, task.workspace, task.requestID)
 	if err != nil {
 		slog.Error("beesuh: checking completed agent task failed", "workspace", task.workspace, "request", task.requestID, "error", err)
+		return
+	}
+	if errors.Is(runErr, ErrAwaitingApproval) {
+		cancelledJSON, _ := json.Marshal(Result{RequestID: task.requestID, State: "cancelled"})
+		if err := r.mutate(cleanup, []rhiza.SQLStatement{
+			// Case 1: Approval is still pending -> park task as awaiting_approval.
+			{
+				SQL: `UPDATE agent_tasks SET state='awaiting_approval'
+WHERE workspace=? AND request_id=? AND state='running'
+  AND EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status='pending')`,
+				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
+			},
+			// Case 2: Rejected before finishAgentTask ran -> cancel run and remove task.
+			{
+				SQL: `UPDATE runs SET state='cancelled', result=?
+WHERE workspace=? AND request_id=? AND state='awaiting_approval'
+  AND EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status='rejected')`,
+				Args: []any{string(cancelledJSON), task.workspace, task.requestID, task.workspace, task.requestID},
+			},
+			{
+				SQL: `DELETE FROM agent_tasks
+WHERE workspace=? AND request_id=? AND state='running'
+  AND EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status='rejected')`,
+				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
+			},
+			// Case 3: Approved before finishAgentTask ran -> clear parked run and its partial journal, then re-queue immediately.
+			{
+				SQL: `DELETE FROM journal
+WHERE workspace=? AND request_id=?
+  AND EXISTS (SELECT 1 FROM runs WHERE workspace=? AND request_id=? AND state='awaiting_approval')
+  AND NOT EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status IN ('pending','rejected'))`,
+				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID, task.workspace, task.requestID},
+			},
+			{
+				SQL: `DELETE FROM runs
+WHERE workspace=? AND request_id=? AND state='awaiting_approval'
+  AND NOT EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status IN ('pending','rejected'))`,
+				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
+			},
+			{
+				SQL: `UPDATE agent_tasks SET state='queued'
+WHERE workspace=? AND request_id=? AND state='running'
+  AND NOT EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status IN ('pending','rejected'))`,
+				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
+			},
+		}); err != nil {
+			slog.Error("beesuh: settling awaiting_approval agent task failed", "workspace", task.workspace, "request", task.requestID, "error", err)
+			return
+		}
+		r.wakeAgentWorker()
 		return
 	}
 	if len(rows) != 0 {

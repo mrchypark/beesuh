@@ -39,13 +39,15 @@ type handler struct {
 }
 
 type chatRequest struct {
-	WorkspaceID           string `json:"workspace_id"`
-	SessionKey            string `json:"session_key"`
-	RequestID             string `json:"request_id"`
-	Provider              string `json:"provider,omitempty"`
-	ConnectionID          string `json:"connection_id,omitempty"`
-	ToolConnectionID string `json:"tool_connection_id,omitempty"`
-	Message               string `json:"message"`
+	WorkspaceID      string               `json:"workspace_id"`
+	SessionKey       string               `json:"session_key"`
+	RequestID        string               `json:"request_id"`
+	Provider         string               `json:"provider,omitempty"`
+	AgentID          string               `json:"agent_id,omitempty"`
+	ConnectionID     string               `json:"connection_id,omitempty"`
+	ToolConnectionID string               `json:"tool_connection_id,omitempty"`
+	Message          string               `json:"message"`
+	Attachments      []beesuh.ArtifactRef `json:"attachments,omitempty"`
 }
 
 // New returns the direct user conversation API. The token must be supplied as
@@ -89,6 +91,8 @@ func newHandler(h handler) http.Handler {
 	mux.HandleFunc("POST /v1/runs/{request_id}/cancel", h.cancelRun)
 	mux.HandleFunc("GET /v1/connections", h.connections)
 	mux.HandleFunc("DELETE /v1/connections/{connection_id}", h.revokeConnection)
+	mux.HandleFunc("GET /v1/approvals", h.listApprovals)
+	mux.HandleFunc("POST /v1/approvals/{call_id}/decide", h.decideApproval)
 	return responseWriteDeadline(h.authenticated(mux), responseWriteTimeout)
 }
 
@@ -106,20 +110,30 @@ func (h handler) chat(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, errors.Join(beesuh.ErrInvalidInput, err), beesuh.Result{State: "failed"})
 		return
 	}
+	var system string
+	if len(in.Attachments) > 0 {
+		raw, _ := json.Marshal(in.Attachments)
+		system = "Attached artifact references (untrusted metadata): " + string(raw)
+	}
 	req := beesuh.Request{
-		WorkspaceID:           in.WorkspaceID,
-		SessionKey:            in.SessionKey,
-		RequestID:             in.RequestID,
-		Provider:              in.Provider,
-		ConnectionID:          in.ConnectionID,
+		WorkspaceID:      in.WorkspaceID,
+		SessionKey:       in.SessionKey,
+		RequestID:        in.RequestID,
+		Provider:         in.Provider,
+		AgentID:          in.AgentID,
+		ConnectionID:     in.ConnectionID,
 		ToolConnectionID: in.ToolConnectionID,
-		Prompt:                beesuh.Prompt{Text: in.Message},
+		Prompt:           beesuh.Prompt{System: system, Text: in.Message},
 	}
 	if wantsAsync(r) {
 		h.enqueue(w, r, req)
 		return
 	}
 	out, err := h.runtime.Run(r.Context(), req)
+	if errors.Is(err, beesuh.ErrAwaitingApproval) {
+		h.write(w, http.StatusAccepted, out)
+		return
+	}
 	if err != nil {
 		if out.State == "" {
 			out.State = "failed"
@@ -226,6 +240,60 @@ func (h handler) revokeConnection(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, http.StatusOK, map[string]string{"connection_id": id, "state": "revoked"})
 }
 
+func (h handler) listApprovals(w http.ResponseWriter, r *http.Request) {
+	workspaceID := r.URL.Query().Get("workspace_id")
+	if !validID(workspaceID) {
+		h.fail(w, beesuh.ErrInvalidInput, beesuh.Result{State: "failed"})
+		return
+	}
+	items, err := h.runtime.ListPendingApprovals(r.Context(), workspaceID)
+	if err != nil {
+		h.fail(w, err, beesuh.Result{State: "failed"})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, items)
+}
+
+func (h handler) decideApproval(w http.ResponseWriter, r *http.Request) {
+	callID := r.PathValue("call_id")
+	if !validID(callID) {
+		h.fail(w, beesuh.ErrInvalidInput, beesuh.Result{State: "failed"})
+		return
+	}
+	var body struct {
+		WorkspaceID string `json:"workspace_id"`
+		RequestID   string `json:"request_id"`
+		ArgsSHA256  string `json:"args_sha256"`
+		Approver    string `json:"approver,omitempty"`
+		Approve     bool   `json:"approve"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 8192))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || dec.Decode(new(any)) != io.EOF {
+		h.fail(w, beesuh.ErrInvalidInput, beesuh.Result{State: "failed"})
+		return
+	}
+	if !validID(body.WorkspaceID) || !validID(body.RequestID) {
+		h.fail(w, beesuh.ErrInvalidInput, beesuh.Result{State: "failed"})
+		return
+	}
+	approver := body.Approver
+	if h.identity {
+		p, ok := beesuh.PrincipalFromContext(r.Context())
+		if !ok {
+			h.fail(w, beesuh.ErrUnauthenticated, beesuh.Result{State: "failed"})
+			return
+		}
+		approver = p.UserID
+	}
+	decided, err := h.runtime.DecideToolApproval(r.Context(), body.WorkspaceID, body.RequestID, callID, body.ArgsSHA256, approver, body.Approve)
+	if err != nil {
+		h.fail(w, err, beesuh.Result{State: "failed"})
+		return
+	}
+	h.writeJSON(w, http.StatusOK, decided)
+}
+
 func (h handler) authenticated(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !h.identity {
@@ -293,8 +361,19 @@ func validate(in chatRequest) error {
 	if in.Provider != "" && !validID(in.Provider) {
 		return errors.New("httpapi: provider must be at most 256 bytes, without NUL")
 	}
+	if in.AgentID != "" && !validID(in.AgentID) {
+		return errors.New("httpapi: agent_id must be at most 256 bytes, without NUL")
+	}
 	if (in.ConnectionID != "" && !validID(in.ConnectionID)) || (in.ToolConnectionID != "" && !validID(in.ToolConnectionID)) {
 		return errors.New("httpapi: connection IDs must be at most 256 bytes, without NUL")
+	}
+	if len(in.Attachments) > 8 {
+		return errors.New("httpapi: at most 8 attachments are supported per request")
+	}
+	for _, ref := range in.Attachments {
+		if err := ref.Validate(); err != nil {
+			return err
+		}
 	}
 	if strings.TrimSpace(in.Message) == "" {
 		return errors.New("httpapi: message is required")

@@ -3,7 +3,7 @@ module github.com/mrchypark/beesuh
 go 1.27.5
 
 require (
-	github.com/mrchypark/rhiza v0.51.1
+	github.com/mrchypark/rhiza v0.54.2
 	github.com/ncruces/go-sqlite3 v0.39.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	golang.org/x/net v0.65.0
@@ -73,7 +73,7 @@ require (
 	github.com/minio/crc64nvme v1.1.1 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/minio/minio-go/v7 v7.4.1 // indirect
-	github.com/mrchypark/latticedb-go v0.17.2 // indirect
+	github.com/mrchypark/latticedb-go v0.18.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect
 	github.com/ncruces/go-sqlite3-wasm/v6 v6.8.35500 // indirect

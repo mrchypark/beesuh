@@ -560,24 +560,40 @@ func (r *Runtime) nativeHistory(ctx context.Context, req Request) ([][]model.Mes
 	// Fetch bounded complete recent successful turns, not a LIMIT on messages that
 	// could leave a tool result without its matching assistant call.
 	rows, err := r.query(ctx, `SELECT request_id FROM runs WHERE workspace=? AND session_key=? AND state='succeeded' ORDER BY rowid DESC LIMIT 8`, req.WorkspaceID, req.SessionKey)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	placeholders := make([]string, len(rows))
+	args := make([]any, 0, 2+len(rows))
+	args = append(args, req.WorkspaceID, req.SessionKey)
+	for i, row := range rows {
+		placeholders[i] = "?"
+		args = append(args, row[0])
+	}
+	entries, err := r.query(ctx, `SELECT request_id, payload FROM journal WHERE workspace=? AND session_key=? AND kind='message' AND request_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY seq`, args...)
 	if err != nil {
 		return nil, err
 	}
-	var history [][]model.Message
-	for i := len(rows) - 1; i >= 0; i-- {
-		entries, err := r.query(ctx, `SELECT payload FROM journal WHERE workspace=? AND session_key=? AND request_id=? AND kind='message' ORDER BY seq`, req.WorkspaceID, req.SessionKey, rows[i][0])
-		if err != nil {
+	byRequest := make(map[string][]model.Message, len(rows))
+	for _, entry := range entries {
+		reqID, okID := entry[0].(string)
+		raw, okRaw := entry[1].(string)
+		if !okID || !okRaw {
+			return nil, errors.New("beesuh: unexpected journal history row type")
+		}
+		var msg model.Message
+		if err := json.Unmarshal([]byte(raw), &msg); err != nil {
 			return nil, err
 		}
-		var turn []model.Message
-		for _, entry := range entries {
-			var msg model.Message
-			if err := json.Unmarshal([]byte(entry[0].(string)), &msg); err != nil {
-				return nil, err
-			}
-			turn = append(turn, msg)
+		byRequest[reqID] = append(byRequest[reqID], msg)
+	}
+	history := make([][]model.Message, 0, len(rows))
+	for i := len(rows) - 1; i >= 0; i-- {
+		reqID, ok := rows[i][0].(string)
+		if !ok {
+			continue
 		}
-		if len(turn) > 0 {
+		if turn := byRequest[reqID]; len(turn) > 0 {
 			history = append(history, turn)
 		}
 	}

@@ -48,6 +48,7 @@ type workerGate struct {
 	ctx          context.Context
 	pod          string
 	matches      func(context.Context, int64) bool
+	watchOwner   func() (<-chan uint64, func(), error)
 	open         func(context.Context, int64) (http.Handler, func() error, error)
 	mu           sync.Mutex
 	current      *workerSession
@@ -58,6 +59,9 @@ type workerGate struct {
 
 func newWorkerGate(ctx context.Context, host *managedsql.Host, inbox inboxAPI, pod string, token []byte, cfg workerConfig) *workerGate {
 	g := &workerGate{ctx: ctx, pod: pod, identity: cfg.service != nil}
+	g.watchOwner = func() (<-chan uint64, func(), error) {
+		return host.WatchTables("managed_owner")
+	}
 	g.matches = func(ctx context.Context, epoch int64) bool {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -226,9 +230,25 @@ func (g *workerGate) watch(s *workerSession) {
 	defer g.watchers.Done()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var ownerCh <-chan uint64
+	stopWatch := func() {}
+	if g.watchOwner != nil {
+		if ch, stop, err := g.watchOwner(); err == nil {
+			ownerCh, stopWatch = ch, stop
+		}
+	}
+	defer stopWatch()
 	for {
 		select {
 		case <-s.ctx.Done():
+		case _, ok := <-ownerCh:
+			if !ok {
+				ownerCh = nil
+				continue
+			}
+			if g.matches(s.ctx, s.epoch) {
+				continue
+			}
 		case <-ticker.C:
 			if g.matches(s.ctx, s.epoch) {
 				continue

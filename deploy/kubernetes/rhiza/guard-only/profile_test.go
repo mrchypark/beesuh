@@ -34,6 +34,9 @@ func TestEmbeddedGuardProfile(t *testing.T) {
 	if !p.HasGuardProfile() || p.Policy.AllowDataLoss {
 		t.Fatal("expected guard profile without data loss")
 	}
+	if p.TmpSizeLimitMiB != 256 {
+		t.Fatalf("expected explicit TmpSizeLimitMiB=256, got %d", p.TmpSizeLimitMiB)
+	}
 	// OFF is a CR setting. The runtime Secret still requires a guard profile.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(profile), &raw); err != nil {
@@ -54,5 +57,13 @@ func TestEmbeddedGuardProfile(t *testing.T) {
 	}
 	if _, err := operator.DecodeV1Alpha2RuntimeProfile(bytes.NewReader(invalid)); err == nil {
 		t.Fatal("accepted invalid Policy")
+	}
+	raw["TmpSizeLimitMiB"] = json.RawMessage(`8193`)
+	invalidTmp, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := operator.DecodeV1Alpha2RuntimeProfile(bytes.NewReader(invalidTmp)); err == nil {
+		t.Fatal("accepted invalid TmpSizeLimitMiB above max")
 	}
 }

@@ -10,6 +10,7 @@
     "allowDataLoss": false
   },
   "PeerPort": 9090,
+  "TmpSizeLimitMiB": 256,
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "ProfileSecretName": "runtime",
   "Storage": {

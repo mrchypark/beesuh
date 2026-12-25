@@ -9,7 +9,7 @@ one Pod. The [Kiri worker test](../../../docs/kiri-beesuh-worker-2026-12-15.md)
 used a single container with Lightpanda; the base worker sample omits CDP.
 For browser tools, see the [single-container build and overlay](browser-worker/).
 
-Use the v0.51.1 Operator, init image and Go SDK together. The [cluster](cluster.yaml)
+Use the v0.54.2 Operator, init image and Go SDK together. The [cluster](cluster.yaml)
 runs three embedded voters, not three independent chat workers. Follow the
 [Kiri setup and measured recovery](../../../docs/kiri-beesuh-verified-2026-12-15.md)
 for the namespace-scoped operator, CRDs, RBAC and isolated storage prerequisites.
@@ -43,3 +43,9 @@ Readiness is not proof of a three-voter membership. Verify the roster and
 linearizable reads across Pods. Do not expose the operator token to tenants.
 Deleting this CR alone leaves orphaned resources; clean up the dedicated
 namespace, test-only cluster bindings and disposable storage separately.
+
+## Optional Rhiza v0.54.2 settings
+
+- **`TmpSizeLimitMiB`**: Explicitly caps the `/tmp` `emptyDir` volume (default `256`, max `8192` MiB). Set explicitly in the embedded writer profile (`guard-only/profile.template.json`) to prevent ephemeral-storage evictions during large checkpoints or worker runs.
+- **`objstore_archive_inline` (`inline-s2-v1`)**: New clusters only. Reduces S3 object count and transfer size, but older leaders cannot read inline archives. Do not enable on existing clusters.
+- **`Host.WatchTables` / `WatchTip` / `EphemeralPublish`**: Beesuh uses `Host.WatchTables` for immediate wakeup on `agent_tasks` and `managed_owner` changes (with existing ticker fallbacks). `WatchTip` and best-effort `EphemeralPublish`/`EphemeralSubscribe` remain available when a concrete consumer is needed (e.g., live metrics or non-durable peer hints).

@@ -388,6 +388,18 @@ func (r *Runtime) reconcileAgentTasks(ctx context.Context) error {
 func (r *Runtime) agentLoop(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	var watch <-chan uint64
+	stopWatch := func() {}
+	if d, ok := r.db.(*managedRuntimeDB); ok && d.host != nil {
+		if w, ok := d.host.(interface {
+			WatchTables(...string) (<-chan uint64, func(), error)
+		}); ok {
+			if ch, stop, err := w.WatchTables("agent_tasks"); err == nil {
+				watch, stopWatch = ch, stop
+			}
+		}
+	}
+	defer stopWatch()
 	for {
 		for ctx.Err() == nil {
 			task, found, err := r.claimAgentTask(ctx)
@@ -406,6 +418,10 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-r.agentWake:
+		case _, ok := <-watch:
+			if !ok {
+				watch = nil
+			}
 		case <-ticker.C:
 		}
 	}

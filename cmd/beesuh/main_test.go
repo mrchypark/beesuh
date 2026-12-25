@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/beesuh"
-	"github.com/mrchypark/beesuh/opencode"
+	"github.com/mrchypark/beesuh/model"
 )
 
 func TestCloseWithError(t *testing.T) {
@@ -157,7 +157,7 @@ func TestStorageInitProcess(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, exe, append([]string{"-test.run=^TestStorageInitProcess$", "--"}, args...)...)
 		for _, value := range os.Environ() {
-			if !strings.HasPrefix(value, "BEESUH_") && !strings.HasPrefix(value, "OPENCODE_") && !strings.HasPrefix(value, "CONDUCTOR_") {
+			if !strings.HasPrefix(value, "BEESUH_") && !strings.HasPrefix(value, "OPENCODE_") {
 				cmd.Env = append(cmd.Env, value)
 			}
 		}
@@ -174,9 +174,9 @@ func TestStorageInitProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"-listen", "127.0.0.1:0"}, {"-message", "hello"}, {"-recover"}, {"-compos"}, {"-interactive"},
+		{"-listen", "127.0.0.1:0"}, {"-message", "hello"}, {"-recover"}, {"-interactive"},
 		{"-session", "test"}, {"-providers", "missing.json"}, {"-service-config", "missing.json"},
-		{"-model", "ignored"}, {"-backend", "opencode"}, {"-message="}, {"-recover=false"}, {"unexpected"}, {"-unknown"},
+		{"-model", "ignored"}, {"-message="}, {"-recover=false"}, {"unexpected"}, {"-unknown"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			missing := filepath.Join(t.TempDir(), "must-not-exist")
@@ -190,7 +190,7 @@ func TestStorageInitProcess(t *testing.T) {
 			}
 		})
 	}
-	db, err := beesuh.Open(context.Background(), beesuh.Options{DataDir: data, BackendID: "test", MaxConcurrent: 1, OpenCode: opencode.Config{BaseURL: "http://127.0.0.1:1", Directory: t.TempDir()}})
+	db, err := beesuh.Open(context.Background(), beesuh.Options{DataDir: data, BackendID: "test", MaxConcurrent: 1, Native: &beesuh.NativeOptions{Provider: model.Config{BaseURL: "http://127.0.0.1:1/v1", Model: "m"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

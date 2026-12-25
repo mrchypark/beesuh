@@ -2,6 +2,7 @@ package beesuh
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -12,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrchypark/beesuh/conductor"
 	"github.com/mrchypark/beesuh/model"
+	"github.com/mrchypark/beesuh/toolgateway"
 	"github.com/mrchypark/rhiza"
 )
 
@@ -158,6 +159,30 @@ func TestCancellationActiveNative(t *testing.T) {
 	}
 }
 
+var errPostCommitAcknowledgementLoss = errors.New("test: post-commit acknowledgement lost")
+
+type faultingRuntimeDB struct {
+	DB           runtimeDB
+	executeFault func(rhiza.ExecuteRequest) bool
+}
+
+func (f *faultingRuntimeDB) Close() error { return f.DB.Close() }
+
+func (f *faultingRuntimeDB) Query(ctx context.Context, req rhiza.QueryRequest) (rhiza.QueryResponse, error) {
+	return f.DB.Query(ctx, req)
+}
+
+func (f *faultingRuntimeDB) Execute(ctx context.Context, req rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+	res, err := f.DB.Execute(ctx, req)
+	if err != nil {
+		return res, err
+	}
+	if f.executeFault != nil && f.executeFault(req) {
+		return rhiza.ExecuteResponse{}, errPostCommitAcknowledgementLoss
+	}
+	return res, nil
+}
+
 func TestCancellationLostAcknowledgement(t *testing.T) {
 	opts := nativeOptions(t.TempDir(), t.TempDir(), "http://127.0.0.1:1", nil)
 	r := nativeOpen(t, opts)
@@ -261,23 +286,26 @@ func TestCancellationRestartRetainsRunningFenceAndEffects(t *testing.T) {
 	}
 }
 
-func TestCancellationUncertainConductorStaysFenced(t *testing.T) {
+func TestCancellationUncertainExternalMutationStaysFenced(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
-	conduit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		close(entered)
-		select {
-		case <-req.Context().Done():
-		case <-release:
-		}
-	}))
-	defer conduit.Close()
 	defer close(release)
+	gw := &toolgateway.Config{
+		Tools: []toolgateway.ToolSpec{{Name: "deploy", Mode: toolgateway.ModeMutation}},
+		Executor: toolgateway.ExecutorFunc(func(ctx context.Context, call toolgateway.Call) (json.RawMessage, error) {
+			close(entered)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return json.RawMessage(`{"ok":true}`), nil
+			}
+		}),
+	}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		completion(w, "", "tool_calls", model.ToolCall{ID: "emit", Type: "function", Function: model.FunctionCall{Name: "conductor_emit", Arguments: `{"name":"deploy","data":{}}`}})
+		completion(w, "", "tool_calls", model.ToolCall{ID: "emit", Type: "function", Function: model.FunctionCall{Name: "deploy", Arguments: `{}`}})
 	}))
 	defer provider.Close()
-	cfg := &conductor.Config{BaseURL: conduit.URL, AllowedEvents: []string{"deploy"}, Bindings: map[string]conductor.Binding{"deploy": {HandlerKey: "payload.echo", HandlerVersion: "1", OperationKey: "payload.echo"}}}
-	r := nativeOpen(t, nativeOptions(t.TempDir(), t.TempDir(), provider.URL, cfg))
+	r := nativeOpen(t, nativeOptions(t.TempDir(), t.TempDir(), provider.URL, gw))
 	defer r.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -404,35 +432,6 @@ func TestCancellationTombstoneCapacityAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestCancellationLegacyLibraryStopsWithoutNewEngine(t *testing.T) {
-	f := newFakeOpenCode(t)
-	f.promptGate = make(chan struct{})
-	r := openTestRuntime(t, f, t.TempDir(), 1)
-	defer r.Close()
-	defer close(f.promptGate)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	req := testRequest("session", "cancel", "hello")
-	done := make(chan cancellationOutcome, 1)
-	go func() { out, err := r.Run(ctx, req); done <- cancellationOutcome{out, err} }()
-	select {
-	case <-f.prompted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("legacy prompt not dispatched")
-	}
-	if _, err := r.CancelRun(t.Context(), req.WorkspaceID, req.RequestID); err != nil {
-		t.Fatal(err)
-	}
-	got := awaitCancellationRun(t, done)
-	if got.err != nil || got.out.State != "cancelled" {
-		t.Fatalf("legacy outcome=%+v", got)
-	}
-	_, _, aborts := f.counts()
-	if aborts != 1 {
-		t.Fatalf("legacy aborts=%d", aborts)
-	}
-}
-
 func TestCancellationPreservesExistingHashAndFailureReplay(t *testing.T) {
 	opts := nativeOptions(t.TempDir(), t.TempDir(), "http://127.0.0.1:1", nil)
 	r := nativeOpen(t, opts)
@@ -535,17 +534,21 @@ func (f cancellationRoundTrip) RoundTrip(req *http.Request) (*http.Response, err
 
 func TestCancellationAmbiguousCommitStopsHeldModelToolDispatch(t *testing.T) {
 	var effects atomic.Int32
-	conduit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { effects.Add(1); w.WriteHeader(http.StatusAccepted) }))
-	defer conduit.Close()
 	entered, release := make(chan context.Context, 1), make(chan struct{})
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(release) })
-	cfg := &conductor.Config{BaseURL: conduit.URL, AllowedEvents: []string{"deploy"}, Bindings: map[string]conductor.Binding{"deploy": {HandlerKey: "payload.echo", HandlerVersion: "1", OperationKey: "payload.echo"}}}
-	opts := nativeOptions(t.TempDir(), t.TempDir(), "http://fixture.invalid", cfg)
+	gw := &toolgateway.Config{
+		Tools: []toolgateway.ToolSpec{{Name: "deploy", Mode: toolgateway.ModeMutation}},
+		Executor: toolgateway.ExecutorFunc(func(ctx context.Context, call toolgateway.Call) (json.RawMessage, error) {
+			effects.Add(1)
+			return json.RawMessage(`{"ok":true}`), nil
+		}),
+	}
+	opts := nativeOptions(t.TempDir(), t.TempDir(), "http://fixture.invalid", gw)
 	opts.Native.Provider.HTTPClient = &http.Client{Transport: cancellationRoundTrip(func(req *http.Request) (*http.Response, error) {
 		entered <- req.Context()
 		<-release
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"emit","type":"function","function":{"name":"conductor_emit","arguments":"{\"name\":\"deploy\",\"data\":{}}"}}]},"finish_reason":"tool_calls"}]}`)), Request: req}, nil
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"emit","type":"function","function":{"name":"deploy","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)), Request: req}, nil
 	})}
 	r := nativeOpen(t, opts)
 	defer r.Close()

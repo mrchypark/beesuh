@@ -152,7 +152,7 @@ func TestRevocationSnapshotRejectsMismatchedCommittedIntent(t *testing.T) {
 	}{
 		{name: "wrong user", want: func() Connection { c := base; c.UserID = "other"; return c }(), rowState: "pending", withRow: true, wantErr: ErrRevocationPending},
 		{name: "wrong workspace", want: func() Connection { c := base; c.WorkspaceID = "other"; return c }(), rowState: "pending", withRow: true, wantErr: ErrRevocationPending},
-		{name: "wrong kind", want: func() Connection { c := base; c.Kind = "conductor"; return c }(), rowState: "pending", withRow: true, wantErr: ErrRevocationPending},
+		{name: "wrong kind", want: func() Connection { c := base; c.Kind = "tool_gateway"; return c }(), rowState: "pending", withRow: true, wantErr: ErrRevocationPending},
 		{name: "wrong target", want: func() Connection { c := base; c.TargetID = "other"; return c }(), rowState: "pending", withRow: true, wantErr: ErrRevocationPending},
 		{name: "wrong credential ref", want: func() Connection { c := base; c.CredentialRef = "other"; return c }(), rowState: "pending", withRow: true, wantErr: ErrRevocationPending},
 		{name: "wrong generation", want: func() Connection { c := base; c.Generation--; return c }(), rowState: "pending", withRow: true, wantErr: ErrRevocationPending},

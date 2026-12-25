@@ -26,7 +26,7 @@ func fakeCodexCLI() {
 			configs[args[i+1]] = true
 		}
 	}
-	if output == "" || !filepath.IsAbs(output) || !strings.Contains(strings.Join(args, " "), "--strict-config") || !strings.Contains(strings.Join(args, " "), "--ignore-user-config") || !strings.Contains(strings.Join(args, " "), "--ephemeral") || !strings.Contains(strings.Join(args, " "), "--sandbox read-only") || os.Getenv("BEESUH_MODEL_API_KEY") != "" || os.Getenv("CONDUCTOR_TOKEN") != "" {
+	if output == "" || !filepath.IsAbs(output) || !strings.Contains(strings.Join(args, " "), "--strict-config") || !strings.Contains(strings.Join(args, " "), "--ignore-user-config") || !strings.Contains(strings.Join(args, " "), "--ephemeral") || !strings.Contains(strings.Join(args, " "), "--sandbox read-only") || os.Getenv("BEESUH_MODEL_API_KEY") != "" || os.Getenv("EXTERNAL_TOKEN") != "" {
 		os.Exit(9)
 	}
 	for _, key := range []string{"features.plugins=false", "features.hooks=false", "features.browser_use=false", "features.computer_use=false", "features.image_generation=false", "features.browser_use_external=false", "features.in_app_browser=false", "features.in_app_chat=false", "features.in_app_local_automation=false", "features.remote_plugin=false", "features.skill_search=false", "features.skill_mcp_dependency_install=false", "features.code_mode_host=false", "features.view_image=false", "features.goals=false"} {
@@ -76,7 +76,7 @@ func fakeCodexCLI() {
 	}
 	response := `{"content":"ok","tool_calls":[]}`
 	if strings.Contains(string(input), `"content":"tool"`) {
-		response = `{"content":"","tool_calls":[{"id":"call_1","name":"conductor_emit","arguments":"{}"}]}`
+		response = `{"content":"","tool_calls":[{"id":"call_1","name":"external_action","arguments":"{}"}]}`
 	}
 	if strings.Contains(string(input), `"content":"invalid"`) {
 		response = `{"content":"ok","tool_calls":[{"id":"call_1","name":"nope","arguments":"{}"}]}`
@@ -89,14 +89,14 @@ func fakeCodexCLI() {
 
 func TestCompleteCLIProtocol(t *testing.T) {
 	t.Setenv("BEESUH_MODEL_API_KEY", "secret")
-	t.Setenv("CONDUCTOR_TOKEN", "secret")
+	t.Setenv("EXTERNAL_TOKEN", "secret")
 	c := &Client{command: os.Args[0], model: "test", codexHome: t.TempDir()}
-	request := Request{Messages: []Message{{Role: "user", Content: "tool", ProviderState: json.RawMessage(`"secret-state"`)}}, Tools: []Tool{{Type: "function", Function: Function{Name: "conductor_emit", Parameters: json.RawMessage(`{"type":"object"}`)}}}}
+	request := Request{Messages: []Message{{Role: "user", Content: "tool", ProviderState: json.RawMessage(`"secret-state"`)}}, Tools: []Tool{{Type: "function", Function: Function{Name: "external_action", Parameters: json.RawMessage(`{"type":"object"}`)}}}}
 	out, err := c.completeCLI(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.FinishReason != "tool_calls" || len(out.Message.ToolCalls) != 1 || out.Message.ToolCalls[0].Function.Name != "conductor_emit" {
+	if out.FinishReason != "tool_calls" || len(out.Message.ToolCalls) != 1 || out.Message.ToolCalls[0].Function.Name != "external_action" {
 		t.Fatalf("unexpected response: %+v", out)
 	}
 	if out.Usage.Available() || out.Usage.PromptTokens != -1 || out.Usage.CompletionTokens != -1 || out.Usage.TotalTokens != -1 {
@@ -122,7 +122,7 @@ func TestCompleteCLIRequiresAdvisoryBudgetOptIn(t *testing.T) {
 
 func TestCompleteCLIRejectsUnknownToolAndCancels(t *testing.T) {
 	c := &Client{command: os.Args[0], model: "test", codexHome: t.TempDir()}
-	tools := []Tool{{Type: "function", Function: Function{Name: "conductor_emit", Parameters: json.RawMessage(`{"type":"object"}`)}}}
+	tools := []Tool{{Type: "function", Function: Function{Name: "external_action", Parameters: json.RawMessage(`{"type":"object"}`)}}}
 	if _, err := c.completeCLI(context.Background(), Request{Messages: []Message{{Role: "user", Content: "invalid"}}, Tools: tools}); err == nil {
 		t.Fatal("expected unknown tool error")
 	}

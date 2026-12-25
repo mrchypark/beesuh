@@ -10,10 +10,6 @@ import (
 )
 
 // Tombstones also cover admitted work that has not yet created a runs row.
-var cancellationMigration = rhiza.Migration{Version: 13, Name: "run-cancellation", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE TABLE run_cancellations (workspace TEXT NOT NULL, request_id TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(workspace,request_id))`},
-}}
-
 type runControl struct{ cancel context.CancelFunc }
 
 func cancellationKey(workspace, request string) string { return workspace + "\x00" + request }

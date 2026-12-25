@@ -2,22 +2,12 @@ package beesuh
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/mrchypark/rhiza"
 )
-
-// workspaceUncertaintyMigration records external effects whose outcome is not
-// known. The row is the authority: a restart, a new session, or a different
-// connection cannot make an unresolved effect safe again.
-var workspaceUncertaintyMigration = rhiza.Migration{Version: 6, Name: "workspace-uncertainty", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE TABLE uncertain_effects (workspace TEXT NOT NULL, effect_key TEXT NOT NULL, session_key TEXT NOT NULL, request_id TEXT NOT NULL, event TEXT NOT NULL, disposition TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(workspace,effect_key))`},
-	{SQL: `CREATE INDEX uncertain_effects_pending ON uncertain_effects(workspace,disposition)`},
-}}
 
 // Uncertain-effect dispositions. A pending row has no retention horizon until
 // an authoritative resolution is recorded.
@@ -155,92 +145,11 @@ func (r *Runtime) resolveUncertainEffect(ctx context.Context, workspace, effectK
 		return errors.Join(ErrInvalidInput, errors.New("beesuh: disposition must be resolved or abandoned"))
 	}
 	// Wait for any in-flight dispatch to finish before changing a disposition.
-	// The write lock excludes every conductor_emit dispatch, so a fence row can
+	// The write lock excludes every external mutation dispatch, so a fence row can
 	// never leave pending while its POST is still on the wire. Without this a
 	// second request could pass the reservation and apply a duplicate effect
 	// after the operator had already declared this one resolved or abandoned.
 	r.fenceMu.Lock()
 	defer r.fenceMu.Unlock()
 	return r.mutate(ctx, []rhiza.SQLStatement{{SQL: `UPDATE uncertain_effects SET disposition=? WHERE workspace=? AND effect_key=? AND disposition=?`, Args: []any{disposition, workspace, effectKey, dispositionPending}, ExpectedRowsAffected: one()}})
-}
-
-// reconcileLegacyIntents upgrades pre-uncertainty rows. Before this table
-// existed, an unacknowledged Conductor effect was recorded only as a
-// tool_intent journal row. Creating an empty uncertainty table would therefore
-// reopen a workspace that had already lost an acknowledgement, so every
-// tool_intent without a matching tool_result is treated as unresolved and
-// fenced until an operator inspects it.
-//
-// This is deliberately conservative: it can fence an operation that never
-// reached Conductor, which is safe, and never clears one that might have.
-func (r *Runtime) reconcileLegacyIntents(ctx context.Context) error {
-	rows, err := r.query(ctx, `SELECT seq,workspace,session_key,request_id,payload FROM journal WHERE kind='tool_intent'`)
-	if err != nil {
-		return err
-	}
-	type intent struct {
-		workspace string
-		session   string
-		requestID string
-		effectKey string
-		event     string
-		callID    string
-	}
-	pending := make([]intent, 0, len(rows))
-	for _, row := range rows {
-		var payload struct {
-			EffectKey string `json:"effect_key"`
-			Call      struct {
-				ID       string `json:"id"`
-				Function struct {
-					Name string `json:"name"`
-				} `json:"function"`
-			} `json:"call"`
-		}
-		if jsonErr := json.Unmarshal([]byte(row[4].(string)), &payload); jsonErr != nil {
-			// An unreadable intent is unresolved evidence; fence the workspace
-			// rather than assuming the effect completed.
-			pending = append(pending, intent{workspace: row[1].(string), session: row[2].(string), requestID: row[3].(string), effectKey: "legacy_journal_" + fmt.Sprint(row[0]), event: "unknown", callID: ""})
-			continue
-		}
-		// Only Conductor emits are external effects. Local tools cannot lose an
-		// acknowledgement to a third party.
-		if payload.Call.Function.Name != "conductor_emit" || payload.EffectKey == "" {
-			continue
-		}
-		pending = append(pending, intent{workspace: row[1].(string), session: row[2].(string), requestID: row[3].(string), effectKey: payload.EffectKey, event: "legacy", callID: payload.Call.ID})
-	}
-	if len(pending) == 0 {
-		return nil
-	}
-	statements := make([]rhiza.SQLStatement, 0, len(pending))
-	for _, item := range pending {
-		// Match a tool_result recorded for the same call, not merely for the
-		// same request. A different tool completing in that request says nothing
-		// about whether this Conductor emit was acknowledged.
-		qerr := error(nil)
-		var results [][]any
-		if item.callID != "" {
-			results, qerr = r.query(ctx, `SELECT 1 FROM journal WHERE workspace=? AND session_key=? AND request_id=? AND kind='tool_result' AND json_extract(payload,'$.call_id')=? LIMIT 1`, item.workspace, item.session, item.requestID, item.callID)
-		} else {
-			// The intent could not be parsed, so the call identity is unknown.
-			// Correlating by request alone would risk clearing it on an
-			// unrelated result, so only an exact request match is accepted.
-			results, qerr = r.query(ctx, `SELECT 1 FROM journal WHERE workspace=? AND session_key=? AND request_id=? AND kind='tool_result' LIMIT 1`, item.workspace, item.session, item.requestID)
-		}
-		if qerr != nil {
-			return qerr
-		}
-		if len(results) > 0 {
-			continue
-		}
-		statements = append(statements, rhiza.SQLStatement{SQL: `INSERT INTO uncertain_effects(workspace,effect_key,session_key,request_id,event,disposition,recorded_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(workspace,effect_key) DO NOTHING`, Args: []any{item.workspace, item.effectKey, item.session, item.requestID, item.event, dispositionPending, time.Now().Unix()}})
-	}
-	if len(statements) == 0 {
-		return nil
-	}
-	if err := r.mutate(ctx, statements); err != nil {
-		return errors.Join(errors.New("beesuh: failed to reconcile pre-upgrade effects"), err)
-	}
-	return nil
 }

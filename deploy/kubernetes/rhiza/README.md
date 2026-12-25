@@ -1,6 +1,6 @@
 # Beesuh on the official Rhiza Operator
 
-For the separate [embedded writer recovery drill](guard-only/), use its own profile, CR, RBAC and Service. Run `sh check-crds.sh kiri` before any Kiri deployment; stop on mismatch.
+Run `sh check-crds.sh kiri` before any Kiri deployment; stop on mismatch.
 
 For chat, models and background execution use [worker.yaml](worker.yaml)
 instead of the inbox-only cluster below. Configure the model and credentials
@@ -46,6 +46,6 @@ namespace, test-only cluster bindings and disposable storage separately.
 
 ## Optional Rhiza v0.54.2 settings
 
-- **`TmpSizeLimitMiB`**: Explicitly caps the `/tmp` `emptyDir` volume (default `256`, max `8192` MiB). Set explicitly in the embedded writer profile (`guard-only/profile.template.json`) to prevent ephemeral-storage evictions during large checkpoints or worker runs.
+- **`TmpSizeLimitMiB`**: Explicitly caps the `/tmp` `emptyDir` volume (default `256`, max `8192` MiB) to prevent ephemeral-storage evictions during large checkpoints or worker runs.
 - **`objstore_archive_inline` (`inline-s2-v1`)**: New clusters only. Reduces S3 object count and transfer size, but older leaders cannot read inline archives. Do not enable on existing clusters.
 - **`Host.WatchTables` / `WatchTip` / `EphemeralPublish`**: Beesuh uses `Host.WatchTables` for immediate wakeup on `agent_tasks` and `managed_owner` changes (with existing ticker fallbacks). `WatchTip` and best-effort `EphemeralPublish`/`EphemeralSubscribe` remain available when a concrete consumer is needed (e.g., live metrics or non-durable peer hints).

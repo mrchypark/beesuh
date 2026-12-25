@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,32 +18,22 @@ import (
 
 const maxAgentTaskBytes = 64 << 10
 
-var agentTasksMigration = rhiza.Migration{Version: 15, Name: "agent-tasks", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE TABLE agent_tasks (workspace TEXT NOT NULL, request_id TEXT NOT NULL, principal TEXT NOT NULL, request TEXT NOT NULL CHECK(length(request) <= 65536), input_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','running','blocked')), failure_category TEXT NOT NULL DEFAULT '' CHECK(length(failure_category) <= 64), enqueued_at INTEGER NOT NULL, PRIMARY KEY(workspace,request_id))`},
-	{SQL: `CREATE INDEX agent_tasks_queue ON agent_tasks(state,enqueued_at,workspace,request_id)`},
-}}
-
 type agentTaskPayload struct {
-	WorkspaceID           string          `json:"workspace_id"`
-	SessionKey            string          `json:"session_key"`
-	RequestID             string          `json:"request_id"`
-	Provider              string          `json:"provider,omitempty"`
-	ConnectionID          string          `json:"connection_id,omitempty"`
-	ConductorConnectionID string          `json:"conductor_connection_id,omitempty"`
-	Prompt                agentTaskPrompt `json:"prompt"`
-	Timeout               time.Duration   `json:"timeout_ns,omitempty"`
+	WorkspaceID      string          `json:"workspace_id"`
+	SessionKey       string          `json:"session_key"`
+	RequestID        string          `json:"request_id"`
+	Provider         string          `json:"provider,omitempty"`
+	AgentID          string          `json:"agent_id,omitempty"`
+	ConnectionID     string          `json:"connection_id,omitempty"`
+	ToolConnectionID string          `json:"tool_connection_id,omitempty"`
+	Prompt           agentTaskPrompt `json:"prompt"`
+	Timeout          time.Duration   `json:"timeout_ns,omitempty"`
 }
 
 type agentTaskPrompt struct {
 	System string          `json:"system,omitempty"`
 	Text   string          `json:"text"`
-	Model  *agentTaskModel `json:"model,omitempty"`
 	Schema json.RawMessage `json:"schema,omitempty"`
-}
-
-type agentTaskModel struct {
-	ProviderID string `json:"provider_id"`
-	ModelID    string `json:"model_id"`
 }
 
 type agentTask struct {
@@ -179,6 +170,9 @@ func (r *Runtime) enqueuePrevious(ctx context.Context, req Request, hash string)
 		if err := json.Unmarshal([]byte(rows[0][2].(string)), &out); err != nil {
 			return Result{}, true, err
 		}
+		if out.State == "awaiting_approval" {
+			return out, true, ErrAwaitingApproval
+		}
 		if out.State != "succeeded" && out.State != "cancelled" {
 			return out, true, replayFailure(out.FailureCategory, out.Error)
 		}
@@ -209,12 +203,9 @@ func (r *Runtime) previousAgentTask(ctx context.Context, req Request, hash strin
 func encodeAgentTask(principal Principal, req Request) (string, string, error) {
 	p := agentTaskPayload{
 		WorkspaceID: req.WorkspaceID, SessionKey: req.SessionKey, RequestID: req.RequestID,
-		Provider: req.Provider, ConnectionID: req.ConnectionID, ConductorConnectionID: req.ConductorConnectionID,
+		Provider: req.Provider, AgentID: req.AgentID, ConnectionID: req.ConnectionID, ToolConnectionID: req.ToolConnectionID,
 		Prompt:  agentTaskPrompt{System: req.Prompt.System, Text: req.Prompt.Text, Schema: req.Prompt.Schema},
 		Timeout: req.Timeout,
-	}
-	if req.Prompt.Model != nil {
-		p.Prompt.Model = &agentTaskModel{ProviderID: req.Prompt.Model.ProviderID, ModelID: req.Prompt.Model.ModelID}
 	}
 	b, err := json.Marshal(p)
 	if err != nil {
@@ -237,11 +228,8 @@ func decodeAgentTask(raw string) (Request, error) {
 	}
 	req := Request{
 		WorkspaceID: p.WorkspaceID, SessionKey: p.SessionKey, RequestID: p.RequestID,
-		Provider: p.Provider, ConnectionID: p.ConnectionID, ConductorConnectionID: p.ConductorConnectionID,
+		Provider: p.Provider, AgentID: p.AgentID, ConnectionID: p.ConnectionID, ToolConnectionID: p.ToolConnectionID,
 		Prompt: Prompt{System: p.Prompt.System, Text: p.Prompt.Text, Schema: p.Prompt.Schema}, Timeout: p.Timeout,
-	}
-	if p.Prompt.Model != nil {
-		req.Prompt.Model = &Model{ProviderID: p.Prompt.Model.ProviderID, ModelID: p.Prompt.Model.ModelID}
 	}
 	return req, nil
 }
@@ -269,7 +257,7 @@ func decodeAgentPrincipal(raw string) (Principal, error) {
 	if len(raw) > 4096 {
 		return p, ErrUnauthenticated
 	}
-	if err := decodeAgentJSON(raw, &p); err != nil || !validOrganizationID(p.OrganizationID) || validIdentity(p.UserID, p.WorkspaceID) != nil || strings.ContainsAny(p.UserID+p.WorkspaceID, "\r\n") || !utf8.ValidString(p.UserID+p.WorkspaceID) {
+	if err := decodeAgentJSON(raw, &p); err != nil || !validOrganizationID(p.OrganizationID) || !validOrganizationID(p.AgentInstanceID) || validIdentity(p.UserID, p.WorkspaceID) != nil || strings.ContainsAny(p.UserID+p.WorkspaceID, "\r\n") || !utf8.ValidString(p.UserID+p.WorkspaceID) {
 		return Principal{}, ErrUnauthenticated
 	}
 	return p, nil
@@ -390,30 +378,67 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 	defer ticker.Stop()
 	var watch <-chan uint64
 	stopWatch := func() {}
-	if d, ok := r.db.(*managedRuntimeDB); ok && d.host != nil {
-		if w, ok := d.host.(interface {
-			WatchTables(...string) (<-chan uint64, func(), error)
-		}); ok {
-			if ch, stop, err := w.WatchTables("agent_tasks"); err == nil {
-				watch, stopWatch = ch, stop
-			}
+	if w, ok := r.db.(interface {
+		WatchTables(...string) (<-chan uint64, func(), error)
+	}); ok {
+		if ch, stop, err := w.WatchTables("agent_tasks"); err == nil {
+			watch, stopWatch = ch, stop
 		}
 	}
 	defer stopWatch()
+	maxWorkers := max(1, r.opts.MaxConcurrent)
+	sem := make(chan struct{}, maxWorkers)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	var inFlightMu sync.Mutex
+	inFlightSessions := map[string]bool{}
+	inFlightCount := 0
 	for {
 		for ctx.Err() == nil {
-			task, found, err := r.claimAgentTask(ctx)
+			select {
+			case sem <- struct{}{}:
+			default:
+				goto waitWake
+			}
+			inFlightMu.Lock()
+			busy := make(map[string]bool, len(inFlightSessions))
+			for k := range inFlightSessions {
+				busy[k] = true
+			}
+			idle := inFlightCount == 0
+			inFlightMu.Unlock()
+
+			task, sessionKey, found, err := r.claimAgentTaskFor(ctx, busy, idle)
 			if err != nil {
+				<-sem
 				if ctx.Err() == nil {
 					slog.Error("beesuh: claiming agent task failed", "error", err)
 				}
 				break
 			}
 			if !found {
+				<-sem
 				break
 			}
-			r.processAgentTask(ctx, task)
+			inFlightMu.Lock()
+			inFlightSessions[sessionKey] = true
+			inFlightCount++
+			inFlightMu.Unlock()
+			wg.Add(1)
+			go func(t agentTask, sk string) {
+				defer wg.Done()
+				defer func() {
+					inFlightMu.Lock()
+					delete(inFlightSessions, sk)
+					inFlightCount--
+					inFlightMu.Unlock()
+					<-sem
+					r.wakeAgentWorker()
+				}()
+				r.processAgentTask(ctx, t)
+			}(task, sessionKey)
 		}
+	waitWake:
 		select {
 		case <-ctx.Done():
 			return
@@ -427,47 +452,63 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 	}
 }
 
-func (r *Runtime) claimAgentTask(ctx context.Context) (agentTask, bool, error) {
+func (r *Runtime) claimAgentTaskFor(ctx context.Context, busySessions map[string]bool, noLocalInFlight bool) (agentTask, string, bool, error) {
 	if err := r.CheckManagedOwner(ctx); err != nil {
-		return agentTask{}, false, err
+		return agentTask{}, "", false, err
 	}
 	// The poll is only a hint. A concurrent enqueue wakes the worker; the
 	// fenced conditional update below remains the authority to dispatch.
 	if r.isManaged() {
 		rows, err := r.query(ctx, `SELECT 1 FROM agent_tasks WHERE state IN ('queued','running') LIMIT 1`)
 		if err != nil || len(rows) == 0 {
-			return agentTask{}, false, err
+			return agentTask{}, "", false, err
 		}
 	}
 	r.cancelMu.Lock()
 	defer r.cancelMu.Unlock()
-	if err := r.mutate(ctx, []rhiza.SQLStatement{
+	cleanupStmts := []rhiza.SQLStatement{
 		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id)`},
-		r.interruptedAgentTask(),
-	}); err != nil {
-		return agentTask{}, false, err
 	}
-	rows, err := r.query(ctx, `SELECT workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at FROM agent_tasks WHERE state='queued' ORDER BY enqueued_at,workspace,request_id LIMIT 1`)
+	if noLocalInFlight {
+		cleanupStmts = append(cleanupStmts, r.interruptedAgentTask())
+	}
+	if err := r.mutate(ctx, cleanupStmts); err != nil {
+		return agentTask{}, "", false, err
+	}
+	rows, err := r.query(ctx, `SELECT workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at FROM agent_tasks WHERE state='queued' ORDER BY enqueued_at,workspace,request_id LIMIT 32`)
 	if err != nil || len(rows) == 0 {
-		return agentTask{}, false, err
+		return agentTask{}, "", false, err
 	}
-	task, err := taskFromRow(rows[0])
-	if err != nil {
-		return agentTask{}, false, err
+	for _, row := range rows {
+		task, err := taskFromRow(row)
+		if err != nil {
+			return agentTask{}, "", false, err
+		}
+		sk := task.workspace + "\x00" + task.requestID
+		if decoded, decErr := decodeAgentTask(task.request); decErr == nil {
+			sk = task.workspace + "\x00" + decoded.SessionKey
+		}
+		if busySessions[sk] {
+			continue
+		}
+		requested, err := r.cancellationRequested(ctx, task.workspace, task.requestID)
+		if err != nil {
+			return agentTask{}, "", false, err
+		}
+		if requested {
+			if err := r.deleteAgentTask(ctx, task.workspace, task.requestID); err != nil {
+				return agentTask{}, "", false, err
+			}
+			continue
+		}
+		err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: `UPDATE agent_tasks SET state='running' WHERE workspace=? AND request_id=? AND state='queued'`, Args: []any{task.workspace, task.requestID}, ExpectedRowsAffected: one()}})
+		if err != nil {
+			return agentTask{}, "", false, err
+		}
+		task.state = "running"
+		return task, sk, true, nil
 	}
-	requested, err := r.cancellationRequested(ctx, task.workspace, task.requestID)
-	if err != nil {
-		return agentTask{}, false, err
-	}
-	if requested {
-		return agentTask{}, false, r.deleteAgentTask(ctx, task.workspace, task.requestID)
-	}
-	err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: `UPDATE agent_tasks SET state='running' WHERE workspace=? AND request_id=? AND state='queued'`, Args: []any{task.workspace, task.requestID}, ExpectedRowsAffected: one()}})
-	if err != nil {
-		return agentTask{}, false, err
-	}
-	task.state = "running"
-	return task, true, nil
+	return agentTask{}, "", false, nil
 }
 
 func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {

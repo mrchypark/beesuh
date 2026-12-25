@@ -8,7 +8,7 @@ import (
 )
 
 func TestUncertainEffectInspection(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	t.Cleanup(func() { _ = r.Close() })
 	ctx := context.Background()

@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/mrchypark/beesuh/opencode"
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 )
@@ -59,7 +58,7 @@ func TestManagedRuntimeBorrowAndFence(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	req := Request{WorkspaceID: "workspace", SessionKey: "s", RequestID: "run", Prompt: opencode.Prompt{Text: "hello"}}
+	req := Request{WorkspaceID: "workspace", SessionKey: "s", RequestID: "run", Prompt: Prompt{Text: "hello"}}
 	for range 2 {
 		if _, err := r.Run(ctx, req); err != nil {
 			t.Fatal(err)

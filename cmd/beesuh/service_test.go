@@ -16,8 +16,8 @@ import (
 
 	"github.com/mrchypark/beesuh"
 	"github.com/mrchypark/beesuh/auth"
-	"github.com/mrchypark/beesuh/conductor"
 	"github.com/mrchypark/beesuh/model"
+	"github.com/mrchypark/beesuh/toolgateway"
 )
 
 type oauthFixture struct {
@@ -97,7 +97,7 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 	if e := os.WriteFile(secret, []byte("client-secret"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	f.s = &serviceConfig{Issuer: base, IntrospectionURL: base + "/introspect", UserInfoURL: base + "/userinfo", ClientID: "beesuh", ClientSecretFile: secret, Audience: "beesuh", RequiredScopes: []string{"execute"}, Goauthy: &serviceDiscovery{Resource: "https://accounts.example/connections", Providers: map[string]string{"external": "p"}}, client: &http.Client{Timeout: time.Second, CheckRedirect: noServiceRedirect}}
+	f.s = &serviceConfig{Issuer: base, IntrospectionURL: base + "/introspect", UserInfoURL: base + "/userinfo", ClientID: "beesuh", ClientSecretFile: secret, Audience: "beesuh", RequiredScopes: []string{"execute"}, client: &http.Client{Timeout: time.Second, CheckRedirect: noServiceRedirect}}
 	return f
 }
 func TestServiceAuthValidation(t *testing.T) {
@@ -268,7 +268,7 @@ func TestServiceRejectsLegacyConfiguration(t *testing.T) {
 	if err = json.Unmarshal(b, &valid); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"valid", "connections", "empty connections", "null connections", "token_url", "authority_url", "missing goauthy"} {
+	for _, name := range []string{"valid", "connections", "empty connections", "null connections", "token_url", "authority_url"} {
 		t.Run(name, func(t *testing.T) {
 			config := make(map[string]any)
 			for k, v := range valid {
@@ -285,8 +285,6 @@ func TestServiceRejectsLegacyConfiguration(t *testing.T) {
 				config["token_url"] = ""
 			case "authority_url":
 				config["authority_url"] = "https://accounts.example/beesuh"
-			case "missing goauthy":
-				delete(config, "goauthy")
 			}
 			data, err := json.Marshal(config)
 			if err != nil {
@@ -308,7 +306,7 @@ func TestServiceRejectsLegacyConfiguration(t *testing.T) {
 }
 
 func TestServiceConfigureRejectsAmbientCredentials(t *testing.T) {
-	for _, name := range []string{"singleton", "singleton key", "named key", "named key env", "named login", "named command", "named client", "named account", "named auth", "conductor", "conductors", "no discovery"} {
+	for _, name := range []string{"singleton", "singleton key", "named key", "named key env", "named login", "named command", "named client", "named account", "named auth", "tool_gateway", "tool_gateways"} {
 		t.Run(name, func(t *testing.T) {
 			f := newOAuthFixture(t)
 			o := beesuh.Options{Native: &beesuh.NativeOptions{Providers: map[string]model.Config{"p": {BaseURL: "https://model.example/v1", Model: "test"}}, DefaultProvider: "p"}}
@@ -336,12 +334,10 @@ func TestServiceConfigureRejectsAmbientCredentials(t *testing.T) {
 				}
 			case "named client":
 				extra.HTTPClient = &http.Client{}
-			case "conductor":
-				o.Native.Conductor = &conductor.Config{Token: "shared"}
-			case "conductors":
-				o.Native.Conductors = map[string]conductor.Config{"unused": {Token: "shared"}}
-			case "no discovery":
-				f.s.Goauthy = nil
+			case "tool_gateway":
+				o.Native.ToolGateway = &toolgateway.Config{Tools: []toolgateway.ToolSpec{{Name: "deploy"}}}
+			case "tool_gateways":
+				o.Native.ToolGateways = map[string]toolgateway.Config{"unused": {Tools: []toolgateway.ToolSpec{{Name: "deploy"}}}}
 			}
 			o.Native.Providers["unused"] = extra
 			if err := f.s.configure(&o); err == nil {

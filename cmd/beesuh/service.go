@@ -20,20 +20,16 @@ import (
 	"github.com/mrchypark/beesuh/auth"
 )
 
-// Only trusted issuer and provider routing policy belongs in this file.
+// Only trusted OAuth2/OIDC issuer settings belong in this file.
 type serviceConfig struct {
-	Issuer           string            `json:"issuer"`
-	IntrospectionURL string            `json:"introspection_url"`
-	UserInfoURL      string            `json:"userinfo_url"`
-	ClientID         string            `json:"client_id"`
-	ClientSecretFile string            `json:"client_secret_file"`
-	Audience         string            `json:"audience"`
-	RequiredScopes   []string          `json:"required_scopes"`
-	Goauthy          *serviceDiscovery `json:"goauthy"`
-	Shared           json.RawMessage   `json:"shared,omitempty"`
+	Issuer           string   `json:"issuer"`
+	IntrospectionURL string   `json:"introspection_url"`
+	UserInfoURL      string   `json:"userinfo_url"`
+	ClientID         string   `json:"client_id"`
+	ClientSecretFile string   `json:"client_secret_file"`
+	Audience         string   `json:"audience"`
+	RequiredScopes   []string `json:"required_scopes"`
 	client           *http.Client
-	providerClient   *http.Client
-	shared           *sharedService
 }
 
 func serviceUserID(issuer, subject string) string {
@@ -59,13 +55,7 @@ func loadService(filename string) (*serviceConfig, error) {
 	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
 		return nil, errors.New("invalid OAuth service configuration")
 	}
-	if s.Goauthy == nil || !s.Goauthy.valid() || !strings.HasPrefix(s.Issuer, "https://") {
-		return nil, errors.New("invalid Goauthy discovery configuration")
-	}
 	s.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: noServiceRedirect}
-	if e := s.configureShared(); e != nil {
-		return nil, e
-	}
 	return &s, nil
 }
 
@@ -259,9 +249,6 @@ func (s *serviceConfig) authenticate(r *http.Request) (beesuh.Principal, error) 
 		return beesuh.Principal{}, e
 	}
 	*r = *r.WithContext(context.WithValue(r.Context(), serviceAccessKey{}, parts[1]))
-	if len(s.Shared) != 0 {
-		return s.authenticateShared(r, p)
-	}
 	return p, nil
 }
 func (s *serviceConfig) verify(ctx context.Context, token string) (beesuh.Principal, error) {
@@ -298,12 +285,9 @@ func (s *serviceConfig) verifyHuman(ctx context.Context, token string) (beesuh.P
 }
 func (s *serviceConfig) authorize(ctx context.Context, p beesuh.Principal) error {
 	token, _ := ctx.Value(serviceAccessKey{}).(string)
-	verified, claims, e := s.verifyHuman(ctx, token)
+	verified, _, e := s.verifyHuman(ctx, token)
 	if e != nil {
 		return e
-	}
-	if len(s.Shared) != 0 {
-		return s.authorizeShared(ctx, p, verified, claims)
 	}
 	if verified != p {
 		return beesuh.ErrForbidden
@@ -311,11 +295,13 @@ func (s *serviceConfig) authorize(ctx context.Context, p beesuh.Principal) error
 	return nil
 }
 func (s *serviceConfig) configure(o *beesuh.Options) error {
-	if err := s.configureShared(); err != nil {
-		return err
+	if o.Native == nil || o.Native.ToolGateway != nil {
+		return errors.New("service mode requires native providers without operator tool gateway configuration")
 	}
-	if o.Native == nil || o.Native.Conductor != nil || len(o.Native.Conductors) != 0 {
-		return errors.New("service mode requires native providers without operator Conductor configuration")
+	for _, cfg := range o.Native.ToolGateways {
+		if !cfg.RequireScope || cfg.Executor != nil {
+			return errors.New("service mode tool gateways must require scope without a static executor")
+		}
 	}
 	if !reflect.ValueOf(o.Native.Provider).IsZero() || len(o.Native.Providers) == 0 {
 		return errors.New("service mode requires named providers without a singleton provider")
@@ -325,15 +311,11 @@ func (s *serviceConfig) configure(o *beesuh.Options) error {
 			return errors.New("service mode forbids shared provider credentials and login stores")
 		}
 	}
-	if s.Goauthy == nil {
-		return errors.New("service mode requires Goauthy discovery")
-	}
-	if err := s.Goauthy.configure(o); err != nil {
-		return err
-	}
 	o.RequireIdentity = true
 	o.Authorize = s.authorize
-	o.ResolveCredential = s.resolveDiscovered
+	o.ResolveCredential = func(context.Context, beesuh.Connection) (beesuh.Credential, error) {
+		return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
+	}
 	// PrepareAsync stays unset: the human bearer is request-scoped and cannot
 	// authorize execution after a restart.
 	return nil

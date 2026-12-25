@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/mrchypark/beesuh"
 	"github.com/mrchypark/beesuh/model"
-	"github.com/mrchypark/beesuh/opencode"
 )
 
 func TestNativeChatStatusHistoryAndRun(t *testing.T) {
@@ -113,85 +111,12 @@ func TestNamedProvidersSelectOnlyTheRequestedConnection(t *testing.T) {
 	}
 }
 
-func TestComposEndpointMapsAuthenticatedInput(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"answer\":\"Beesuh\"}"},"finish_reason":"stop"}]}`))
-	}))
-	defer backend.Close()
-	runtime, err := beesuh.Open(context.Background(), beesuh.Options{
-		DataDir: t.TempDir(), BackendID: "native-test", RequireIdentity: true,
-		Authorize: func(context.Context, beesuh.Principal) error { return nil },
-		ResolveCredential: func(_ context.Context, c beesuh.Connection) (beesuh.Credential, error) {
-			return beesuh.Credential{APIKey: "test-key", AccountID: c.UserID}, nil
-		},
-		MaxConcurrent: 1, MaxWaiting: 1, Timeout: time.Second,
-		Native: &beesuh.NativeOptions{Providers: map[string]model.Config{"selected": {BaseURL: backend.URL, Model: "test"}}, DefaultProvider: "selected"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer runtime.Close()
-	if err := runtime.RegisterConnection(context.Background(), beesuh.Connection{ID: "producer-model", UserID: "producer", WorkspaceID: "demo", Kind: "provider", TargetID: "selected", CredentialRef: "producer-account", State: "ready"}); err != nil {
-		t.Fatal(err)
-	}
-	h, err := NewAuthenticatedWithComposProducer(runtime, func(r *http.Request) (beesuh.Principal, error) {
-		if r.Header.Get("Authorization") != "Bearer producer" {
-			return beesuh.Principal{}, beesuh.ErrUnauthenticated
-		}
-		return beesuh.Principal{UserID: "producer", WorkspaceID: "demo"}, nil
-	}, func(_ context.Context, p beesuh.Principal) error {
-		if p.UserID != "producer" || p.WorkspaceID != "demo" {
-			return beesuh.ErrForbidden
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(h)
-	defer server.Close()
-	body, err := os.ReadFile("../examples/compos-input.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := api(t, http.MethodPost, server.URL+"/v1/compos?session_key=user&provider=selected&connection_id=producer-model", "producer", string(body))
-	if response.status != http.StatusOK || !strings.Contains(string(response.body), `"session_id"`) || !strings.Contains(string(response.body), `"answer"`) {
-		t.Fatalf("compos = %d: %s", response.status, response.body)
-	}
-	unauthorized := api(t, http.MethodPost, server.URL+"/v1/compos?session_key=user", "wrong", string(body))
-	if unauthorized.status != http.StatusUnauthorized {
-		t.Fatalf("unauthorized = %d: %s", unauthorized.status, unauthorized.body)
-	}
-}
-
 func TestChatReusesSessionAndReplaysRequest(t *testing.T) {
-	var creates, prompts atomic.Int32
+	var prompts atomic.Int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/session" && r.Method == http.MethodPost:
-			creates.Add(1)
-			_, _ = w.Write([]byte(`{"id":"ses_direct"}`))
-		case r.URL.Path == "/session" && r.Method == http.MethodGet:
-			// Session listing is only reached when a create response was lost.
-			// This backend has no session to rediscover, so it answers empty.
-			_, _ = w.Write([]byte(`[]`))
-		case r.URL.Path == "/session/ses_direct", r.URL.Path == "/session/status":
-			if r.URL.Path == "/session/status" {
-				_, _ = w.Write([]byte(`{"ses_direct":{"type":"idle"}}`))
-			} else {
-				_, _ = w.Write([]byte(`{"id":"ses_direct"}`))
-			}
-		case r.URL.Path == "/session/ses_direct/message":
-			prompts.Add(1)
-			_, _ = w.Write([]byte(`{"info":{"id":"msg_direct","sessionID":"ses_direct","role":"assistant","time":{"completed":1}},"parts":[{"type":"text","text":"hello"}]}`))
-		default:
-			t.Errorf("unexpected backend path %s", r.URL.Path)
-			http.NotFound(w, r)
-		}
+		prompts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hello"}}]}`))
 	}))
 	defer backend.Close()
 	runtime := newRuntime(t, backend.URL)
@@ -207,27 +132,35 @@ func TestChatReusesSessionAndReplaysRequest(t *testing.T) {
 	if first.status != http.StatusOK {
 		t.Fatalf("first status = %d: %s", first.status, first.body)
 	}
+	var firstOut beesuh.Result
+	if err := json.Unmarshal(first.body, &firstOut); err != nil || firstOut.SessionID == "" {
+		t.Fatalf("first result = %#v, %v", firstOut, err)
+	}
 	second := chat(t, server.URL, "secret", `{"workspace_id":"work","session_key":"user","request_id":"two","message":"second"}`)
 	if second.status != http.StatusOK {
 		t.Fatalf("second status = %d: %s", second.status, second.body)
+	}
+	var secondOut beesuh.Result
+	if err := json.Unmarshal(second.body, &secondOut); err != nil || secondOut.SessionID != firstOut.SessionID {
+		t.Fatalf("session not reused: first=%q second=%q", firstOut.SessionID, secondOut.SessionID)
 	}
 	replay := chat(t, server.URL, "secret", `{"workspace_id":"work","session_key":"user","request_id":"one","message":"first"}`)
 	if replay.status != http.StatusOK {
 		t.Fatalf("replay status = %d: %s", replay.status, replay.body)
 	}
-	if creates.Load() != 1 || prompts.Load() != 2 {
-		t.Fatalf("creates=%d prompts=%d", creates.Load(), prompts.Load())
+	if prompts.Load() != 2 {
+		t.Fatalf("prompts=%d, want 2", prompts.Load())
 	}
 	var out beesuh.Result
-	if err := json.Unmarshal(replay.body, &out); err != nil || out.SessionID != "ses_direct" || out.State != "succeeded" {
+	if err := json.Unmarshal(replay.body, &out); err != nil || out.SessionID != firstOut.SessionID || out.State != "succeeded" {
 		t.Fatalf("replay result = %#v, %v", out, err)
 	}
 	status := api(t, http.MethodGet, server.URL+"/v1/status", "secret", "")
-	if status.status != http.StatusOK || !strings.Contains(string(status.body), `"backend":"opencode"`) {
+	if status.status != http.StatusOK || !strings.Contains(string(status.body), `"backend":"native"`) {
 		t.Fatalf("status = %d: %s", status.status, status.body)
 	}
 	history := api(t, http.MethodGet, server.URL+"/v1/history?workspace_id=work&session_key=user", "secret", "")
-	if history.status != http.StatusOK || string(history.body) != "[]\n" {
+	if history.status != http.StatusOK || len(history.body) == 0 {
 		t.Fatalf("history = %d: %s", history.status, history.body)
 	}
 	run := api(t, http.MethodGet, server.URL+"/v1/runs/one?workspace_id=work", "secret", "")
@@ -283,18 +216,9 @@ func TestRuntimeFailureDoesNotExposeTransportAddress(t *testing.T) {
 	runtime, err := beesuh.Open(context.Background(), beesuh.Options{
 		DataDir:   t.TempDir(),
 		BackendID: "transport-error",
-		OpenCode: opencode.Config{BaseURL: "http://provider.invalid", Directory: "/private/workspace", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path == "/session" && r.Method == http.MethodPost {
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"ses_internal"}`))}, nil
-			}
-			if r.URL.Path == "/session" && r.Method == http.MethodGet {
-				// Session listing is only reached when a create response was lost.
-				// Answer empty so this test keeps exercising the prompt transport
-				// failure it was written for.
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`))}, nil
-			}
+		Native: &beesuh.NativeOptions{Provider: model.Config{BaseURL: "http://provider.invalid/v1", Model: "test", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			return nil, errors.New("dial " + internalAddress)
-		})}},
+		})}}},
 		MaxConcurrent: 1,
 		MaxWaiting:    1,
 		Timeout:       time.Second,
@@ -311,11 +235,11 @@ func TestRuntimeFailureDoesNotExposeTransportAddress(t *testing.T) {
 	defer server.Close()
 
 	first := chat(t, server.URL, "secret", `{"workspace_id":"work","session_key":"user","request_id":"one","message":"hello"}`)
-	if first.status != http.StatusConflict || strings.Contains(string(first.body), internalAddress) || strings.Contains(string(first.body), "/private/workspace") {
+	if first.status != http.StatusServiceUnavailable || strings.Contains(string(first.body), internalAddress) || strings.Contains(string(first.body), "/private/workspace") {
 		t.Fatalf("chat = %d: %s", first.status, first.body)
 	}
 	replayed := api(t, http.MethodGet, server.URL+"/v1/runs/one?workspace_id=work", "secret", "")
-	if replayed.status != http.StatusOK || strings.Contains(string(replayed.body), internalAddress) || strings.Contains(string(replayed.body), "/private/workspace") {
+	if replayed.status != http.StatusServiceUnavailable || strings.Contains(string(replayed.body), internalAddress) || strings.Contains(string(replayed.body), "/private/workspace") {
 		t.Fatalf("run = %d: %s", replayed.status, replayed.body)
 	}
 }
@@ -511,7 +435,7 @@ func newRuntime(t *testing.T, baseURL string) *beesuh.Runtime {
 	runtime, err := beesuh.Open(context.Background(), beesuh.Options{
 		DataDir:       t.TempDir(),
 		BackendID:     "test",
-		OpenCode:      opencode.Config{BaseURL: baseURL, Directory: "/work"},
+		Native:        &beesuh.NativeOptions{Provider: model.Config{BaseURL: baseURL + "/v1", Model: "test"}},
 		MaxConcurrent: 1,
 		MaxWaiting:    1,
 		Timeout:       time.Second,

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mrchypark/beesuh/auth"
 	"github.com/mrchypark/beesuh/model"
+	"github.com/mrchypark/beesuh/toolgateway"
 	"strings"
 
 	"github.com/mrchypark/rhiza"
@@ -43,6 +44,9 @@ type Principal struct {
 	OrganizationID string `json:"organization_id,omitempty"`
 	UserID         string `json:"user_id"`
 	WorkspaceID    string `json:"workspace_id"`
+	// AgentInstanceID is optional; when set, storage is isolated per shared
+	// team/role agent instance rather than per individual user.
+	AgentInstanceID string `json:"agent_instance_id,omitempty"`
 }
 
 type principalKey struct{}
@@ -62,7 +66,7 @@ func (r *Runtime) requirePrincipal(ctx context.Context) (Principal, error) {
 		return Principal{}, err
 	}
 	p, ok := PrincipalFromContext(ctx)
-	if !ok || !validOrganizationID(p.OrganizationID) || validIdentity(p.UserID, p.WorkspaceID) != nil || strings.ContainsAny(p.UserID+p.WorkspaceID, "\r\n") {
+	if !ok || !validOrganizationID(p.OrganizationID) || !validOrganizationID(p.AgentInstanceID) || validIdentity(p.UserID, p.WorkspaceID) != nil || strings.ContainsAny(p.UserID+p.WorkspaceID, "\r\n") {
 		return Principal{}, ErrUnauthenticated
 	}
 	if !utf8.ValidString(p.UserID) || !utf8.ValidString(p.WorkspaceID) {
@@ -99,6 +103,9 @@ func (r *Runtime) scopedWorkspace(ctx context.Context, workspace string) (string
 	}
 	// All existing session, request, memory and journal keys use this namespace.
 	// JSON tuple encoding avoids delimiter collisions and hides raw identity in IDs.
+	if p.AgentInstanceID != "" {
+		return roleAgentNamespace(p.OrganizationID, p.WorkspaceID, p.AgentInstanceID), nil
+	}
 	return identityNamespace(p.OrganizationID, p.UserID, p.WorkspaceID), nil
 }
 
@@ -114,6 +121,16 @@ func identityNamespace(organization, user, workspace string) string {
 	return "user_" + digest([]string{user, workspace})
 }
 
+// roleAgentNamespace isolates long-lived team/role agent state by
+// (organization, workspace, agent_instance_id) so authorized members share the
+// same durable session, memory, and approval state.
+func roleAgentNamespace(organization, workspace, agentInstanceID string) string {
+	if organization != "" {
+		return "role_" + digest([]string{organization, workspace, agentInstanceID})
+	}
+	return "role_" + digest([]string{workspace, agentInstanceID})
+}
+
 // scopedWorkspaceForConnection maps a connection's stored workspace onto the
 // same namespace scopedWorkspace produces, without needing a request context.
 // The fence is keyed by that scoped name, so an identity-mode failure has to be
@@ -127,7 +144,7 @@ func (r *Runtime) scopedWorkspaceForConnection(c Connection) string {
 
 func (r *Runtime) bindRequest(ctx context.Context, req *Request) error {
 	if !r.opts.RequireIdentity {
-		if req.ConnectionID != "" || req.ConductorConnectionID != "" {
+		if req.ConnectionID != "" || req.ToolConnectionID != "" {
 			return ErrForbidden
 		}
 		return nil
@@ -147,22 +164,18 @@ func (r *Runtime) bindRequest(ctx context.Context, req *Request) error {
 		return ErrForbidden
 	}
 	req.Provider = c.TargetID
-	if req.ConductorConnectionID != "" {
-		c, err = r.lookupConnection(ctx, req.ConductorConnectionID)
+	if req.ToolConnectionID != "" {
+		c, err = r.lookupConnection(ctx, req.ToolConnectionID)
 		if err != nil {
 			return err
 		}
-		if c.Kind != "conductor" {
+		if c.Kind != "tool_gateway" {
 			return ErrForbidden
 		}
 	}
 	req.WorkspaceID = workspace
 	return nil
 }
-
-var identityMigration = rhiza.Migration{Version: 4, Name: "identity-mode", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE TABLE runtime_identity (id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL)`},
-}}
 
 // Prevent a later operator-mode open from bypassing isolation on a secured DB.
 // Existing operator data must be explicitly migrated, never silently reassigned.
@@ -199,11 +212,12 @@ func (r *Runtime) pinIdentityMode(ctx context.Context) error {
 // Managed CLI profiles supply CodexHome; external app-server profiles supply
 // a profile-bound CodexAuth source. No credential field is serialized.
 type Credential struct {
-	HTTPClient *http.Client          `json:"-"`
-	APIKey     string                `json:"-"`
-	CodexHome  string                `json:"-"`
-	AccountID  string                `json:"-"`
-	CodexAuth  model.CodexAuthSource `json:"-"`
+	HTTPClient   *http.Client          `json:"-"`
+	APIKey       string                `json:"-"`
+	CodexHome    string                `json:"-"`
+	AccountID    string                `json:"-"`
+	CodexAuth    model.CodexAuthSource `json:"-"`
+	ToolExecutor toolgateway.Executor  `json:"-"`
 }
 
 // Called while the caller holds the connection lifecycle lock. Resolvers must
@@ -269,12 +283,14 @@ func (r *Runtime) resolveCredential(ctx context.Context, c Connection) (credenti
 			header = "x-api-key"
 			value = credential.APIKey
 		}
-	} else if c.Kind == "conductor" {
-		cfg, ok := r.native.opts.Conductors[c.TargetID]
-		if !ok {
+	} else if c.Kind == "tool_gateway" {
+		if _, ok := r.native.opts.ToolGateways[c.TargetID]; !ok {
 			return Credential{}, ErrForbidden
 		}
-		base = cfg.HTTPClient
+		if credential.ToolExecutor == nil || credential.HTTPClient != nil || credential.APIKey != "" || credential.CodexHome != "" || credential.CodexAuth != nil {
+			return Credential{}, ErrConnectionUnavailable
+		}
+		return credential, nil
 	} else {
 		return Credential{}, ErrForbidden
 	}

@@ -161,68 +161,6 @@ func TestAsyncChatReturnsAcceptedAndPollsToCompletion(t *testing.T) {
 	}
 }
 
-func TestAsyncComposReturnsAcceptedAndPollsToCompletion(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": "{\"answer\":\"Beesuh\"}"}, "finish_reason": "stop"}}})
-	}))
-	defer backend.Close()
-	runtime, err := beesuh.Open(context.Background(), beesuh.Options{
-		DataDir: t.TempDir(), BackendID: "async-compos", RequireIdentity: true,
-		Authorize: func(context.Context, beesuh.Principal) error { return nil },
-		ResolveCredential: func(_ context.Context, c beesuh.Connection) (beesuh.Credential, error) {
-			return beesuh.Credential{APIKey: "fixture", AccountID: c.UserID}, nil
-		},
-		PrepareAsync: func(ctx context.Context, p beesuh.Principal) (context.Context, error) {
-			return beesuh.WithPrincipal(ctx, p), nil
-		},
-		MaxConcurrent: 1, MaxWaiting: 2, Timeout: 5 * time.Second,
-		Native: &beesuh.NativeOptions{Providers: map[string]model.Config{"team": {BaseURL: backend.URL, Model: "test"}}, DefaultProvider: "team"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer runtime.Close()
-	if err := runtime.RegisterConnection(context.Background(), beesuh.Connection{ID: "producer-model", UserID: "producer", WorkspaceID: "work", Kind: "provider", TargetID: "team", CredentialRef: "producer", State: "ready"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := runtime.StartAgentWorker(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	h, err := NewAuthenticatedWithComposProducer(runtime, func(*http.Request) (beesuh.Principal, error) {
-		return beesuh.Principal{UserID: "producer", WorkspaceID: "work"}, nil
-	}, func(_ context.Context, p beesuh.Principal) error {
-		if p.UserID != "producer" {
-			return beesuh.ErrForbidden
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(h)
-	defer server.Close()
-	body, err := json.Marshal(map[string]any{
-		"agent_definition": map[string]any{"instructions": "Return JSON."},
-		"task_definition": map[string]any{
-			"input_schema":  map[string]any{"type": "object"},
-			"output_schema": map[string]any{"type": "object", "properties": map[string]any{"answer": map[string]any{"type": "string"}}},
-		},
-		"input": map[string]any{}, "subject_ref": map[string]any{},
-		"_compos": map[string]any{"workspace_id": "work", "execution_request_id": "compos-1"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := asyncHTTP(t, http.MethodPost, server.URL+"/v1/compos?session_key=compos&provider=team&connection_id=producer-model", "producer", string(body), true)
-	if response.status != http.StatusAccepted || response.header.Get("Preference-Applied") != "respond-async" || response.header.Get("Vary") != "Prefer" || response.header.Get("Location") != "/v1/runs/compos-1?workspace_id=work" {
-		t.Fatalf("compos accepted = %d %#v %s", response.status, response.header, response.body)
-	}
-	out := waitAsyncState(t, server.URL+response.header.Get("Location"), "producer", "succeeded")
-	if !strings.Contains(string(out.Output), "Beesuh") {
-		t.Fatalf("output = %s", out.Output)
-	}
-}
-
 func TestAsyncWithoutPrepareHookReturns503(t *testing.T) {
 	runtime, err := beesuh.Open(context.Background(), beesuh.Options{
 		DataDir: t.TempDir(), BackendID: "async-no-hook", RequireIdentity: true,

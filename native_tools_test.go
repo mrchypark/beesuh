@@ -65,8 +65,6 @@ func TestNativeMemoryIsolationSkillsAndForget(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Native sessions must not be bound to the incidental CLI working directory.
-	opts.OpenCode.Directory = t.TempDir()
 	r = nativeOpen(t, opts)
 	defer r.Close()
 	if out := run("s", "2", "lookup"); !strings.Contains(string(out.Output), "tea") {
@@ -198,7 +196,7 @@ func TestNativeContextKeepsWholeTurnsAndRejectsSymlinks(t *testing.T) {
 }
 
 func TestRequestIdentitySerializesAcrossSessions(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	gate := make(chan struct{})
 	f.promptGate = gate
 	r := openTestRuntime(t, f, t.TempDir(), 2)
@@ -219,7 +217,7 @@ func TestRequestIdentitySerializesAcrossSessions(t *testing.T) {
 	if runFencedNow(r) {
 		t.Fatal("duplicate request poisoned runtime")
 	}
-	_, prompts, _ := f.counts()
+	prompts, _ := f.counts()
 	if prompts != 1 {
 		t.Fatalf("prompts=%d", prompts)
 	}

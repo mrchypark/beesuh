@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -18,20 +19,22 @@ import (
 )
 
 // This migration belongs only to the operator-managed application path.
-var managedInboxMigration = managedsql.Migration{Version: 16, Name: "managed-inbox-and-owner", Statements: []rhiza.SQLStatement{
+var managedInboxMigration = managedsql.Migration{Version: 2, Name: "managed-inbox-and-owner", Statements: []rhiza.SQLStatement{
 	{SQL: `CREATE TABLE managed_owner (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, epoch INTEGER NOT NULL)`},
 	{SQL: `INSERT INTO managed_owner (id,owner,epoch) VALUES (1,'',0)`},
 	{SQL: `CREATE TABLE managed_operations (token TEXT PRIMARY KEY, intent_id TEXT NOT NULL)`},
 	{SQL: `CREATE TABLE managed_inbox (workspace TEXT NOT NULL, job_id TEXT NOT NULL, session_key TEXT NOT NULL, message TEXT NOT NULL, intent_id TEXT NOT NULL, PRIMARY KEY(workspace,job_id))`},
 }}
 
-var managedPendingMigration = managedsql.Migration{Version: 17, Name: "managed-runtime-pending", Statements: []rhiza.SQLStatement{
+var managedPendingMigration = managedsql.Migration{Version: 3, Name: "managed-runtime-pending", Statements: []rhiza.SQLStatement{
 	{SQL: `CREATE TABLE managed_pending (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, epoch INTEGER NOT NULL, request_id TEXT NOT NULL, intent_hash TEXT NOT NULL)`},
 	{SQL: `CREATE TABLE managed_retired (epoch INTEGER PRIMARY KEY, owner TEXT NOT NULL, request_id TEXT NOT NULL, intent_hash TEXT NOT NULL)`},
 }}
 
 func managedMigrations() []managedsql.Migration {
-	return append(storageMigrations(), managedInboxMigration, managedPendingMigration)
+	all := append(storageMigrations(), managedInboxMigration, managedPendingMigration)
+	sort.Slice(all, func(i, j int) bool { return all[i].Version < all[j].Version })
+	return all
 }
 
 type managedInboxHost interface {

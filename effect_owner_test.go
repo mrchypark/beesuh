@@ -49,7 +49,7 @@ func TestEffectOwnerDeniesDispatch(t *testing.T) {
 	if _, err := new(statefulBrowser).callChecked(ctx, "w", "s", "browser_close", "", "", "", r.checkToolOwner, nil); !errors.Is(err, lost) {
 		t.Fatal(err)
 	}
-	if _, _, err := r.claimAgentTask(ctx); !errors.Is(err, lost) {
+	if _, _, _, err := r.claimAgentTaskFor(ctx, nil, true); !errors.Is(err, lost) {
 		t.Fatal(err)
 	}
 	if err := r.reconcileAgentTasks(ctx); !errors.Is(err, lost) {
@@ -72,7 +72,7 @@ func TestEffectOwnerCrashAndIdlePoll(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, found, err := r.claimAgentTask(ctx); err != nil || found {
+		if _, _, found, err := r.claimAgentTaskFor(ctx, nil, true); err != nil || found {
 			t.Fatalf("reclaimed interrupted task: found=%v err=%v", found, err)
 		}
 		rows, err := r.query(ctx, "SELECT state FROM agent_tasks WHERE request_id='interrupted'")
@@ -80,7 +80,7 @@ func TestEffectOwnerCrashAndIdlePoll(t *testing.T) {
 			t.Fatalf("state=%v err=%v", rows, err)
 		}
 		before := db.writes
-		if _, found, err := r.claimAgentTask(ctx); err != nil || found || db.writes != before {
+		if _, _, found, err := r.claimAgentTaskFor(ctx, nil, true); err != nil || found || db.writes != before {
 			t.Fatalf("idle poll: found=%v err=%v writes=%d", found, err, db.writes-before)
 		}
 	}
@@ -96,7 +96,7 @@ func TestEffectOwnerLostAfterClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	task, found, err := r.claimAgentTask(ctx)
+	task, _, found, err := r.claimAgentTaskFor(ctx, nil, true)
 	if err != nil || !found {
 		t.Fatalf("claim: found=%v err=%v", found, err)
 	}
@@ -107,7 +107,7 @@ func TestEffectOwnerLostAfterClaim(t *testing.T) {
 		t.Fatalf("stale worker: calls=%d writes=%d", calls.Load(), db.writes-before)
 	}
 	db.denied = nil
-	if _, found, err := r.claimAgentTask(ctx); err != nil || found {
+	if _, _, found, err := r.claimAgentTaskFor(ctx, nil, true); err != nil || found {
 		t.Fatalf("replayed old claim: found=%v err=%v", found, err)
 	}
 }

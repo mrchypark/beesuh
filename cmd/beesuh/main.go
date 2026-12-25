@@ -18,11 +18,8 @@ import (
 	"time"
 
 	"github.com/mrchypark/beesuh"
-	"github.com/mrchypark/beesuh/compos"
-	"github.com/mrchypark/beesuh/conductor"
 	"github.com/mrchypark/beesuh/httpapi"
 	"github.com/mrchypark/beesuh/model"
-	"github.com/mrchypark/beesuh/opencode"
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
 )
@@ -39,20 +36,12 @@ func closeWithError(err *error, close func() error) {
 }
 
 func run() (err error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
 	var (
-		backend             = flag.String("backend", "native", "runtime backend: native or opencode")
-		openCodeURL         = flag.String("opencode-url", "http://127.0.0.1:4096", "OpenCode server URL")
-		directory           = flag.String("directory", cwd, "absolute OpenCode working directory")
 		dataDir             = flag.String("data-dir", ".beesuh", "Rhiza data directory")
 		rhizaEnv            = flag.Bool("rhiza-env", false, "load Rhiza cluster and object-store settings from RHIZA_* environment variables")
 		storageInit         = flag.Bool("storage-init", false, "initialize and validate retained local Rhiza storage without starting services; main uses the same -data-dir")
-		backendID           = flag.String("backend-id", "local", "OpenCode backend identity")
+		backendID           = flag.String("backend-id", "local", "runtime backend identity")
 		session             = flag.String("session", "", "required logical session key")
-		composInput         = flag.Bool("compos", false, "read Compos agent outbox data from stdin")
 		message             = flag.String("message", "", "direct user message")
 		workspaceID         = flag.String("workspace", "", "workspace ID for a direct message")
 		requestID           = flag.String("request-id", "", "request ID for a direct message")
@@ -62,16 +51,13 @@ func run() (err error) {
 		totalRuns           = flag.Int("retained-runs-total", 100000, "maximum retained runs in the data directory")
 		retainedSessions    = flag.Int("retained-sessions", 1000, "maximum retained sessions per workspace")
 		totalSessions       = flag.Int("retained-sessions-total", 10000, "maximum retained sessions in the data directory")
-		pendingCreates      = flag.Int("pending-session-creates", 1000, "maximum pending session creations per workspace")
-		totalCreates        = flag.Int("pending-session-creates-total", 10000, "maximum pending session creations in the data directory")
 		retainedConnections = flag.Int("retained-connections", 1000, "maximum retained connections per workspace")
 		totalConnections    = flag.Int("retained-connections-total", 10000, "maximum retained connections in the data directory")
 		timeout             = flag.Duration("timeout", 5*time.Minute, "maximum request duration")
 		recoverOnly         = flag.Bool("recover", false, "abort and reconcile uncertain owned sessions")
-		conductorTools      = flag.Bool("conductor-tools", false, "enable configured Conductor tools")
 		providersFile       = flag.String("providers", "", "native provider registry file")
 		providerID          = flag.String("provider", "", "native provider ID from -providers")
-		modelName           = flag.String("model", os.Getenv("BEESUH_MODEL"), "native model ID, or provider/model with -backend opencode")
+		modelName           = flag.String("model", os.Getenv("BEESUH_MODEL"), "native model ID")
 		modelURL            = flag.String("model-url", os.Getenv("BEESUH_MODEL_URL"), "native OpenAI-compatible model URL")
 		system              = flag.String("system", "", "native system prompt")
 		skillsDir           = flag.String("skills-dir", "", "native skills directory")
@@ -101,7 +87,7 @@ func run() (err error) {
 	}
 	mode, modeSet := os.LookupEnv("RHIZA_APP_MODE")
 	injected := mode == "managed"
-	for _, name := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "RHIZA_GENERATION_GUARD"} {
+	for _, name := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID"} {
 		if _, set := os.LookupEnv(name); set {
 			injected = true
 		}
@@ -113,8 +99,8 @@ func run() (err error) {
 		return errors.New("beesuh: invalid or conflicting RHIZA_APP_MODE")
 	}
 	if *managedWorker {
-		if *managedPassive || (explicitFlag("managed-inbox") && !*managedInbox) || *backend != "native" {
-			return errors.New("-managed-worker requires native backend and managed inbox, not passive mode")
+		if *managedPassive || (explicitFlag("managed-inbox") && !*managedInbox) {
+			return errors.New("-managed-worker requires managed inbox, not passive mode")
 		}
 		*managedInbox = true
 	}
@@ -211,20 +197,14 @@ func run() (err error) {
 		defer stop()
 		return beesuh.InitStorageWithConfig(ctx, *dataDir, storage)
 	}
-	if *listen != "" && !*managedWorker && (strings.TrimSpace(*serviceFile) == "" || *backend != "native" || strings.TrimSpace(*providersFile) == "") {
-		return errors.New("-listen requires -service-config, -backend native and -providers")
+	if *listen != "" && !*managedWorker && (strings.TrimSpace(*serviceFile) == "" || strings.TrimSpace(*providersFile) == "") {
+		return errors.New("-listen requires -service-config and -providers")
 	}
-	if *listen != "" && *conductorTools {
-		return errors.New("-listen forbids operator Conductor configuration")
-	}
-	if (*browserImage != "" || *browserCDP != "") && ((*listen != "" && !*managedWorker) || *serviceFile != "" || *backend != "native") {
+	if (*browserImage != "" || *browserCDP != "") && ((*listen != "" && !*managedWorker) || *serviceFile != "") {
 		return errors.New("browser options require operator native mode")
 	}
-	if *serviceFile != "" && (*listen == "" || *backend != "native" || *providersFile == "") {
-		return errors.New("-service-config requires -listen, -backend native and -providers")
-	}
-	if !filepath.IsAbs(*directory) {
-		return errors.New("-directory must be absolute")
+	if *serviceFile != "" && (*listen == "" || *providersFile == "") {
+		return errors.New("-service-config requires -listen and -providers")
 	}
 	options := beesuh.Options{
 		DataDir:       *dataDir,
@@ -235,85 +215,47 @@ func run() (err error) {
 		Timeout:       *timeout,
 		Capacity: beesuh.CapacityLimits{RunsPerWorkspace: *retainedRuns, RunsGlobal: *totalRuns,
 			SessionsPerWorkspace: *retainedSessions, SessionsGlobal: *totalSessions,
-			PendingCreatesPerWorkspace: *pendingCreates, PendingCreatesGlobal: *totalCreates,
 			ConnectionsPerWorkspace: *retainedConnections, ConnectionsGlobal: *totalConnections},
 	}
-	if *backend == "opencode" {
-		username := os.Getenv("OPENCODE_SERVER_USERNAME")
-		if username == "" {
-			username = "opencode"
-		}
-		options.OpenCode = opencode.Config{BaseURL: *openCodeURL, Directory: *directory, Username: username, Password: os.Getenv("OPENCODE_SERVER_PASSWORD")}
-	}
 	var requestProvider string
-	switch *backend {
-	case "native":
-		var native *beesuh.NativeOptions
-		if strings.TrimSpace(*providersFile) != "" {
-			if explicitFlag("model") || explicitFlag("model-url") {
-				return errors.New("-providers cannot be combined with -model or -model-url")
-			}
-			loadProviders := model.LoadProviders
-			if *serviceFile != "" {
-				loadProviders = model.LoadServiceProviders
-			}
-			providers, defaultProvider, err := loadProviders(*providersFile)
-			if err != nil {
-				return err
-			}
-			native = &beesuh.NativeOptions{Providers: providers, DefaultProvider: defaultProvider, System: *system, SkillsDir: *skillsDir, Memory: *memory, MaxTurns: *maxTurns, MaxContextBytes: *maxContext, MaxOutputTokens: *maxOutput, TokenBudgetPolicy: beesuh.TokenBudgetPolicy(*tokenBudget)}
-			requestProvider = *providerID
-		} else {
-			if strings.TrimSpace(*providerID) != "" {
-				return errors.New("-provider requires -providers")
-			}
-			if strings.TrimSpace(*modelURL) == "" || strings.TrimSpace(*modelName) == "" {
-				return errors.New("-model-url (or BEESUH_MODEL_URL) and -model (or BEESUH_MODEL) are required with -backend native")
-			}
-			native = &beesuh.NativeOptions{Provider: model.Config{BaseURL: *modelURL, APIKey: os.Getenv("BEESUH_MODEL_API_KEY"), Model: *modelName}, System: *system, SkillsDir: *skillsDir, Memory: *memory, MaxTurns: *maxTurns, MaxContextBytes: *maxContext, MaxOutputTokens: *maxOutput, TokenBudgetPolicy: beesuh.TokenBudgetPolicy(*tokenBudget)}
+	var native *beesuh.NativeOptions
+	if strings.TrimSpace(*providersFile) != "" {
+		if explicitFlag("model") || explicitFlag("model-url") {
+			return errors.New("-providers cannot be combined with -model or -model-url")
 		}
-		if *listen != "" && requestProvider != "" {
-			native.DefaultProvider = requestProvider
-			requestProvider = ""
+		loadProviders := model.LoadProviders
+		if *serviceFile != "" {
+			loadProviders = model.LoadServiceProviders
 		}
-		if *conductorTools {
-			var bindings map[string]conductor.Binding
-			if err := json.Unmarshal([]byte(os.Getenv("CONDUCTOR_EVENT_BINDINGS")), &bindings); err != nil {
-				return errors.New("CONDUCTOR_EVENT_BINDINGS must be a JSON object of handler bindings")
-			}
-			native.Conductor = &conductor.Config{Bindings: bindings, BaseURL: os.Getenv("CONDUCTOR_URL"), Token: os.Getenv("CONDUCTOR_TOKEN"), AllowedEvents: split(os.Getenv("CONDUCTOR_ALLOWED_EVENTS"))}
+		providers, defaultProvider, err := loadProviders(*providersFile)
+		if err != nil {
+			return err
 		}
-		native.BrowserImage = *browserImage
-		native.BrowserCDP = *browserCDP
-		options.Native = native
-	case "opencode":
-		if strings.TrimSpace(*providersFile) != "" || strings.TrimSpace(*providerID) != "" {
-			return errors.New("-providers and -provider require -backend native")
+		native = &beesuh.NativeOptions{Providers: providers, DefaultProvider: defaultProvider, System: *system, SkillsDir: *skillsDir, Memory: *memory, MaxTurns: *maxTurns, MaxContextBytes: *maxContext, MaxOutputTokens: *maxOutput, TokenBudgetPolicy: beesuh.TokenBudgetPolicy(*tokenBudget)}
+		requestProvider = *providerID
+	} else {
+		if strings.TrimSpace(*providerID) != "" {
+			return errors.New("-provider requires -providers")
 		}
-		permissions := []opencode.PermissionRule{{Permission: "*", Pattern: "*", Action: "deny"}}
-		if *conductorTools {
-			permissions = append(permissions,
-				opencode.PermissionRule{Permission: "conductor_get_run", Pattern: "*", Action: "allow"},
-			)
+		if strings.TrimSpace(*modelURL) == "" || strings.TrimSpace(*modelName) == "" {
+			return errors.New("-model-url (or BEESUH_MODEL_URL) and -model (or BEESUH_MODEL) are required")
 		}
-		options.Permissions = permissions
-		if *modelName != "" {
-			provider, name, ok := strings.Cut(*modelName, "/")
-			if !ok || strings.TrimSpace(provider) == "" || strings.TrimSpace(name) == "" {
-				return errors.New("-model must be provider/model with -backend opencode")
-			}
-			options.Model = &opencode.Model{ProviderID: provider, ModelID: name}
-		}
-	default:
-		return errors.New("-backend must be native or opencode")
+		native = &beesuh.NativeOptions{Provider: model.Config{BaseURL: *modelURL, APIKey: os.Getenv("BEESUH_MODEL_API_KEY"), Model: *modelName}, System: *system, SkillsDir: *skillsDir, Memory: *memory, MaxTurns: *maxTurns, MaxContextBytes: *maxContext, MaxOutputTokens: *maxOutput, TokenBudgetPolicy: beesuh.TokenBudgetPolicy(*tokenBudget)}
 	}
+	if *listen != "" && requestProvider != "" {
+		native.DefaultProvider = requestProvider
+		requestProvider = ""
+	}
+	native.BrowserImage = *browserImage
+	native.BrowserCDP = *browserCDP
+	options.Native = native
 	if flag.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
-	if *listen != "" && (*recoverOnly || *composInput || *message != "" || *interactive) {
+	if *listen != "" && (*recoverOnly || *message != "" || *interactive) {
 		return errors.New("-listen cannot be combined with one-shot modes")
 	}
-	if *recoverOnly && (*composInput || *message != "" || *interactive) {
+	if *recoverOnly && (*message != "" || *interactive) {
 		return errors.New("-recover cannot be combined with an input")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -351,7 +293,6 @@ func run() (err error) {
 		if err != nil {
 			return err
 		}
-		handler = service.discoveryHandler(runtime, handler)
 		listener, err := net.Listen("tcp", *listen)
 		if err != nil {
 			return err
@@ -386,32 +327,23 @@ func run() (err error) {
 		return errors.New("-session is required")
 	}
 	if *interactive {
-		if *composInput || *message != "" || strings.TrimSpace(*workspaceID) == "" {
-			return errors.New("-interactive requires -workspace and -session, and cannot be combined with -compos or -message")
+		if *message != "" || strings.TrimSpace(*workspaceID) == "" {
+			return errors.New("-interactive requires -workspace and -session, and cannot be combined with -message")
 		}
 		return runInteractive(ctx, runtime, *workspaceID, *session, requestProvider)
 	}
-	if *composInput == (*message != "") {
-		return errors.New("select exactly one of -compos or nonempty -message")
+	if *message == "" {
+		return errors.New("nonempty -message is required")
 	}
-	var request beesuh.Request
-	if *composInput {
-		request, err = compos.Decode(os.Stdin, *session)
-		request.Provider = requestProvider
-	} else {
-		if strings.TrimSpace(*workspaceID) == "" || strings.TrimSpace(*requestID) == "" {
-			return errors.New("-workspace and -request-id are required with -message")
-		}
-		request = beesuh.Request{
-			WorkspaceID: *workspaceID,
-			SessionKey:  *session,
-			RequestID:   *requestID,
-			Provider:    requestProvider,
-			Prompt:      beesuh.Prompt{Text: *message},
-		}
+	if strings.TrimSpace(*workspaceID) == "" || strings.TrimSpace(*requestID) == "" {
+		return errors.New("-workspace and -request-id are required with -message")
 	}
-	if err != nil {
-		return err
+	request := beesuh.Request{
+		WorkspaceID: *workspaceID,
+		SessionKey:  *session,
+		RequestID:   *requestID,
+		Provider:    requestProvider,
+		Prompt:      beesuh.Prompt{Text: *message},
 	}
 	result, runErr := runtime.Run(ctx, request)
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
@@ -465,14 +397,4 @@ func explicitFlag(name string) bool {
 	found := false
 	flag.Visit(func(current *flag.Flag) { found = found || current.Name == name })
 	return found
-}
-
-func split(value string) []string {
-	var out []string
-	for _, value := range strings.Split(value, ",") {
-		if value = strings.TrimSpace(value); value != "" {
-			out = append(out, value)
-		}
-	}
-	return out
 }

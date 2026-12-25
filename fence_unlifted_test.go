@@ -31,13 +31,13 @@ func assertNoReservation(t *testing.T, r *Runtime, req Request) error {
 	return nil
 }
 
-// A rejected reservation is before every agent or Conductor dispatch. The
+// A rejected reservation is before every agent or external tool dispatch. The
 // reservation statements form one atomic batch, so this trigger leaves no run
 // row and no active_request for Recover to reconcile. It must therefore not
 // install a run fence: that would make the workspace permanently unavailable
 // even though no externally visible work was started.
 func TestReservationBatchFailureDoesNotPermanentlyFence(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
@@ -51,10 +51,10 @@ func TestReservationBatchFailureDoesNotPermanentlyFence(t *testing.T) {
 	if _, err := r.Run(t.Context(), blocked); err == nil {
 		t.Fatal("Run accepted a deliberately rejected reservation")
 	}
-	// The failed attempt returns before the agent or Conductor is reached, so a
+	// The failed attempt returns before the agent or external tool is reached, so a
 	// workspace fence would protect nothing. Prove the absence of remote work
 	// rather than inferring it from the returned error.
-	if _, prompts, _ := f.counts(); prompts != 0 {
+	if prompts, _ := f.counts(); prompts != 0 {
 		t.Fatalf("prompts after rejected reservation = %d, want 0", prompts)
 	}
 	if r.runFenceHolds(blocked.WorkspaceID) {
@@ -125,7 +125,7 @@ func TestConnectionGenerationUncertaintyDoesNotPermanentlyFence(t *testing.T) {
 // reservation fence removal relies on, so it is asserted directly rather than
 // through a storage fault that cannot reproduce a lost acknowledgement.
 func TestCommittedReservationWithoutFenceIsRecoverable(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
@@ -147,7 +147,7 @@ func TestCommittedReservationWithoutFenceIsRecoverable(t *testing.T) {
 	if r.runFenceHolds(req.WorkspaceID) {
 		t.Fatal("committed reservation installed a run fence without recovery evidence")
 	}
-	if _, prompts, _ := f.counts(); prompts != 0 {
+	if prompts, _ := f.counts(); prompts != 0 {
 		t.Fatalf("prompts after committed reservation = %d, want 0", prompts)
 	}
 	// No process-local fence is needed: the durable active request still denies

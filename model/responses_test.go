@@ -26,14 +26,14 @@ func TestResponsesRequestAndReplay(t *testing.T) {
 		if calls == 2 && !jsonContains(body["input"], `"encrypted_content":"opaque"`) {
 			t.Fatalf("state was not replayed: %s", body["input"])
 		}
-		_, _ = w.Write([]byte(`{"status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque"},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"conductor_emit","arguments":"{}","status":"completed"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`))
+		_, _ = w.Write([]byte(`{"status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque"},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"external_action","arguments":"{}","status":"completed"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`))
 	}))
 	defer server.Close()
 	c, err := New(Config{BaseURL: server.URL + "/v1", APIKey: "secret", Model: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := Request{Messages: []Message{{Role: "user", Content: "hi"}}, Tools: []Tool{{Type: "function", Function: Function{Name: "conductor_emit", Parameters: json.RawMessage(`{"type":"object"}`)}}}, Schema: json.RawMessage(`{"type":"object"}`), MaxTokens: 12}
+	in := Request{Messages: []Message{{Role: "user", Content: "hi"}}, Tools: []Tool{{Type: "function", Function: Function{Name: "external_action", Parameters: json.RawMessage(`{"type":"object"}`)}}}, Schema: json.RawMessage(`{"type":"object"}`), MaxTokens: 12}
 	out, err := c.completeResponses(context.Background(), in)
 	if err != nil || out.FinishReason != "tool_calls" || out.Message.ToolCalls[0].ID != "call_1" || !jsonContains(out.Message.ProviderState, `"reasoning"`) {
 		t.Fatalf("response: %+v, %v", out, err)
@@ -60,7 +60,7 @@ func TestResponsesRejectsIncompleteAndMixedState(t *testing.T) {
 
 func TestResponsesRejectsIncompleteFunctionCall(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"conductor_emit","arguments":"{}","status":"incomplete"}]}`))
+		_, _ = w.Write([]byte(`{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"external_action","arguments":"{}","status":"incomplete"}]}`))
 	}))
 	defer server.Close()
 	c, _ := New(Config{BaseURL: server.URL, Model: "m"})
@@ -83,7 +83,7 @@ func TestAnthropicPreservesThinkingAndToolInput(t *testing.T) {
 				t.Fatalf("thinking or tool input was not replayed: %s", body["messages"])
 			}
 		}
-		_, _ = w.Write([]byte(`{"role":"assistant","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"hidden","signature":"sig"},{"type":"tool_use","id":"tool_1","name":"conductor_emit","input":{"n":9007199254740993}}],"usage":{"input_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":5,"output_tokens":7}}`))
+		_, _ = w.Write([]byte(`{"role":"assistant","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"hidden","signature":"sig"},{"type":"tool_use","id":"tool_1","name":"external_action","input":{"n":9007199254740993}}],"usage":{"input_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":5,"output_tokens":7}}`))
 	}))
 	defer server.Close()
 	c, err := New(Config{BaseURL: server.URL, Model: "m"})
@@ -146,7 +146,7 @@ func TestAnthropicRequestAndToolResults(t *testing.T) {
 		if !jsonContains(body["system"], "JSON Schema") || !jsonContains(body["messages"], `"tool_result"`) || len(body["tools"]) == 0 {
 			t.Fatalf("missing anthropic fields: %v", body)
 		}
-		_, _ = w.Write([]byte(`{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tool_1","name":"conductor_emit","input":{}}],"usage":{"input_tokens":2,"output_tokens":3}}`))
+		_, _ = w.Write([]byte(`{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tool_1","name":"external_action","input":{}}],"usage":{"input_tokens":2,"output_tokens":3}}`))
 	}))
 	defer server.Close()
 	c, err := New(Config{BaseURL: server.URL + "/v1", APIKey: "secret", Model: "m"})
@@ -155,7 +155,7 @@ func TestAnthropicRequestAndToolResults(t *testing.T) {
 	}
 	out, err := c.completeAnthropic(context.Background(), Request{
 		Messages: []Message{{Role: "system", Content: "be brief"}, {Role: "user", Content: "hi"}, {Role: "assistant", ToolCalls: []ToolCall{{ID: "old_1", Type: "function", Function: FunctionCall{Name: "f", Arguments: `{}`}}}}, {Role: "tool", ToolCallID: "old_1", Content: `{}`}},
-		Tools:    []Tool{{Type: "function", Function: Function{Name: "conductor_emit", Parameters: json.RawMessage(`{"type":"object"}`)}}}, Schema: json.RawMessage(`{"type":"object"}`),
+		Tools:    []Tool{{Type: "function", Function: Function{Name: "external_action", Parameters: json.RawMessage(`{"type":"object"}`)}}}, Schema: json.RawMessage(`{"type":"object"}`),
 	})
 	if err != nil || out.FinishReason != "tool_calls" || out.Message.ToolCalls[0].ID != "tool_1" || out.Usage.TotalTokens != 5 {
 		t.Fatalf("response: %+v, %v", out, err)

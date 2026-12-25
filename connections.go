@@ -11,7 +11,7 @@ import (
 )
 
 // Connection is a service-owned reference to a configured provider or
-// Conductor connector. It deliberately contains no credential material.
+// external tool gateway. It deliberately contains no credential material.
 type Connection struct {
 	OrganizationID string `json:"organization_id,omitempty"`
 	ID             string `json:"id"`
@@ -24,36 +24,6 @@ type Connection struct {
 	Generation     int64  `json:"generation"`
 	Revocation     string `json:"revocation,omitempty"`
 }
-
-var connectionMigration = rhiza.Migration{Version: 3, Name: "connections", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE TABLE connections (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL, state TEXT NOT NULL)`},
-	{SQL: `CREATE INDEX connections_owner ON connections(user_id,workspace_id,id)`},
-}}
-
-// Empty organization preserves ownership of existing personal connections.
-var organizationMigration = rhiza.Migration{Version: 14, Name: "connection-organizations", Statements: []rhiza.SQLStatement{
-	{SQL: `ALTER TABLE connections ADD COLUMN organization_id TEXT NOT NULL DEFAULT ''`},
-	{SQL: `CREATE INDEX connections_organization_owner ON connections(organization_id,user_id,workspace_id,id)`},
-}}
-
-var connectionCredentialMigration = rhiza.Migration{Version: 5, Name: "connection-credentials", Statements: []rhiza.SQLStatement{
-	{SQL: `ALTER TABLE connections ADD COLUMN credential_ref TEXT NOT NULL DEFAULT ''`},
-	{SQL: `ALTER TABLE connections ADD COLUMN generation INTEGER NOT NULL DEFAULT 1`},
-}}
-
-var connectionRevocationMigration = rhiza.Migration{Version: 8, Name: "connection-revocations", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE TABLE connection_revocations (connection_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','confirmed','unavailable')))`},
-}}
-
-// connectionRevocationBackfillMigration closes the upgrade gap from versions
-// that persisted revoked connections before revocation confirmations existed.
-// Those connections are already locally terminal, so retries must not call a
-// host revoker again.
-var connectionRevocationBackfillMigration = rhiza.Migration{Version: 11, Name: "connection-revocation-backfill", Statements: []rhiza.SQLStatement{
-	{SQL: `INSERT INTO connection_revocations(connection_id,generation,state)
-SELECT id,generation,'confirmed' FROM connections WHERE state='revoked'
-ON CONFLICT(connection_id) DO NOTHING`},
-}}
 
 var ErrRevocationPending = errors.New("beesuh: external connection revocation is pending")
 
@@ -70,8 +40,8 @@ func validateConnection(c Connection) error {
 	if !validConnectionText(c.ID) || !validConnectionText(c.UserID) || !validConnectionText(c.WorkspaceID) || !validConnectionText(c.TargetID) || !validConnectionText(c.CredentialRef) {
 		return errors.New("beesuh: connection identities must be nonempty, at most 256 bytes, without NUL")
 	}
-	if c.Kind != "provider" && c.Kind != "conductor" {
-		return errors.New("beesuh: connection kind must be provider or conductor")
+	if c.Kind != "provider" && c.Kind != "tool_gateway" {
+		return errors.New("beesuh: connection kind must be provider or tool_gateway")
 	}
 	if c.State != "ready" && c.State != "needs_login" && c.State != "revoked" {
 		return errors.New("beesuh: invalid connection state")
@@ -105,8 +75,8 @@ func (r *Runtime) RegisterConnection(ctx context.Context, c Connection) error {
 		if _, ok := r.native.clients[c.TargetID]; !ok {
 			return errors.Join(ErrInvalidInput, errors.New("beesuh: connection provider is not configured"))
 		}
-	} else if _, ok := r.native.opts.Conductors[c.TargetID]; !ok {
-		return errors.Join(ErrInvalidInput, errors.New("beesuh: connection conductor is not configured"))
+	} else if _, ok := r.native.opts.ToolGateways[c.TargetID]; !ok {
+		return errors.Join(ErrInvalidInput, errors.New("beesuh: connection tool gateway is not configured"))
 	}
 	unlock, err := r.lockSession(ctx, "connection\x00"+c.ID)
 	if err != nil {

@@ -9,11 +9,6 @@ import (
 	"github.com/mrchypark/rhiza"
 )
 
-// reconstructFinishedRunWithLostAcknowledgement builds the durable and
-// process-local state that remains when finish commits but its caller cannot
-// observe the acknowledgement. It deliberately calls the real Rhiza-backed
-// finish path and then installs the same volatile fence as Run's error path;
-// it does not claim to inject or emulate a network acknowledgement failure.
 func reconstructFinishedRunWithLostAcknowledgement(t *testing.T, r *Runtime, req Request) Result {
 	t.Helper()
 	id, err := r.session(t.Context(), req)
@@ -51,17 +46,13 @@ func reserveRunningRun(t *testing.T, r *Runtime, req Request) string {
 
 func insertOrphanedRunningRun(t *testing.T, r *Runtime, req Request) {
 	t.Helper()
-	// There is deliberately no sessions row for this run. This is the durable
-	// shape left if its session mapping is lost after reservation; the direct
-	// insert reconstructs that database state without pretending a transport
-	// fault made it happen.
 	if err := r.mutate(t.Context(), []rhiza.SQLStatement{{SQL: `INSERT INTO runs(workspace,request_id,session_key,input_hash,state) VALUES(?,?,?,?,'running')`, Args: []any{req.WorkspaceID, req.RequestID, req.SessionKey, digest(req)}}}); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestRecoverLiftsFenceAfterFinishCommittedButAcknowledgementWasLost(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
@@ -77,8 +68,6 @@ func TestRecoverLiftsFenceAfterFinishCommittedButAcknowledgementWasLost(t *testi
 	if r.runFenceHolds(req.WorkspaceID) {
 		t.Fatal("Recover left a fence after its run was already durably finished")
 	}
-	// The terminal row is the durable outcome. Recover must not turn it into an
-	// interrupted result or send another prompt while releasing the stale fence.
 	replayed, err := r.Run(t.Context(), req)
 	if err != nil || !reflect.DeepEqual(replayed, terminal) {
 		t.Fatalf("replay = %+v, %v; want %+v", replayed, err, terminal)
@@ -86,22 +75,18 @@ func TestRecoverLiftsFenceAfterFinishCommittedButAcknowledgementWasLost(t *testi
 	if _, err := r.Run(t.Context(), testRequest("session", "next", "second")); err != nil {
 		t.Fatalf("next run after Recover = %v", err)
 	}
-	if creates, prompts, aborts := f.counts(); creates != 1 || prompts != 1 || aborts != 0 {
-		t.Fatalf("creates=%d prompts=%d aborts=%d, want 1,1,0", creates, prompts, aborts)
+	if prompts, _ := f.counts(); prompts != 1 {
+		t.Fatalf("prompts=%d, want 1", prompts)
 	}
 }
 
 func TestRecoverQueryFailureKeepsLostAcknowledgementFence(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
 	req := testRequest("session", "finished", "first")
 	reconstructFinishedRunWithLostAcknowledgement(t, r, req)
-	// Rename only the source used by Recover's authoritative outstanding-work
-	// read. This is a test-only SQLite state reconstruction, not a claim that a
-	// production acknowledgement failure changes the schema. Restoring the table
-	// lets the same runtime prove that a later healthy Recovery clears the fence.
 	if err := r.mutate(t.Context(), []rhiza.SQLStatement{{SQL: `ALTER TABLE runs RENAME TO runs_recover_fault`}}); err != nil {
 		t.Fatal(err)
 	}
@@ -120,40 +105,13 @@ func TestRecoverQueryFailureKeepsLostAcknowledgementFence(t *testing.T) {
 	if r.runFenceHolds(req.WorkspaceID) {
 		t.Fatal("healthy Recover did not clear the retained stale fence")
 	}
-	if _, prompts, aborts := f.counts(); prompts != 0 || aborts != 0 {
-		t.Fatalf("prompts=%d aborts=%d, want 0,0", prompts, aborts)
-	}
-}
-
-func TestRecoverKeepsLostAcknowledgementFenceWhileSameWorkspaceRunRemainsUnresolved(t *testing.T) {
-	f := newFakeOpenCode(t)
-	r := openTestRuntime(t, f, t.TempDir(), 1)
-	defer r.Close()
-
-	finished := testRequest("finished", "finished", "first")
-	reconstructFinishedRunWithLostAcknowledgement(t, r, finished)
-	pending := testRequest("pending", "pending", "second")
-	pendingID := reserveRunningRun(t, r, pending)
-	f.mu.Lock()
-	f.abortFail = map[string]bool{pendingID: true}
-	f.mu.Unlock()
-
-	if err := r.Recover(t.Context()); !errors.Is(err, ErrUncertain) {
-		t.Fatalf("Recover = %v, want ErrUncertain", err)
-	}
-	if !r.runFenceHolds(finished.WorkspaceID) {
-		t.Fatal("Recover reopened a workspace with another unsettled run")
-	}
-	if _, err := r.Run(t.Context(), testRequest("later", "later", "third")); !errors.Is(err, ErrUncertain) {
-		t.Fatalf("run in workspace with unsettled recovery = %v, want ErrUncertain", err)
-	}
-	if _, prompts, aborts := f.counts(); prompts != 0 || aborts != 1 {
-		t.Fatalf("prompts=%d aborts=%d, want 0,1", prompts, aborts)
+	if prompts, _ := f.counts(); prompts != 0 {
+		t.Fatalf("prompts=%d, want 0", prompts)
 	}
 }
 
 func TestRecoverLiftsStaleRunFenceButKeepsPendingExternalEffectBlocking(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
@@ -177,7 +135,7 @@ func TestRecoverLiftsStaleRunFenceButKeepsPendingExternalEffectBlocking(t *testi
 }
 
 func TestRecoverKeepsFenceForOrphanedRunningRun(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
@@ -196,13 +154,13 @@ func TestRecoverKeepsFenceForOrphanedRunningRun(t *testing.T) {
 	if _, err := r.Run(t.Context(), testRequest("later", "later", "second")); !errors.Is(err, ErrUncertain) {
 		t.Fatalf("run in workspace with orphaned recovery = %v, want ErrUncertain", err)
 	}
-	if creates, prompts, aborts := f.counts(); creates != 0 || prompts != 0 || aborts != 0 {
-		t.Fatalf("creates=%d prompts=%d aborts=%d, want 0,0,0", creates, prompts, aborts)
+	if prompts, _ := f.counts(); prompts != 0 {
+		t.Fatalf("prompts=%d, want 0", prompts)
 	}
 }
 
 func TestRecoverKeepsFenceForOrphanAfterSettlingOtherRunInWorkspace(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
@@ -225,38 +183,13 @@ func TestRecoverKeepsFenceForOrphanAfterSettlingOtherRunInWorkspace(t *testing.T
 	if _, err := r.Run(t.Context(), testRequest("later", "later", "third")); !errors.Is(err, ErrUncertain) {
 		t.Fatalf("run in workspace with orphaned recovery = %v, want ErrUncertain", err)
 	}
-	if _, prompts, aborts := f.counts(); prompts != 0 || aborts != 1 {
-		t.Fatalf("prompts=%d aborts=%d, want 0,1", prompts, aborts)
-	}
-}
-
-func TestRecoverClearsStaleWorkspaceBeforeLaterWorkspaceAbortFailure(t *testing.T) {
-	f := newFakeOpenCode(t)
-	r := openTestRuntime(t, f, t.TempDir(), 1)
-	defer r.Close()
-
-	finished := Request{WorkspaceID: "workspace-a", SessionKey: "finished", RequestID: "finished", Prompt: Prompt{Text: "first"}}
-	reconstructFinishedRunWithLostAcknowledgement(t, r, finished)
-	pending := Request{WorkspaceID: "workspace-b", SessionKey: "pending", RequestID: "pending", Prompt: Prompt{Text: "second"}}
-	pendingID := reserveRunningRun(t, r, pending)
-	r.fenceWorkspace(pending.WorkspaceID)
-	f.mu.Lock()
-	f.abortFail = map[string]bool{pendingID: true}
-	f.mu.Unlock()
-
-	if err := r.Recover(t.Context()); !errors.Is(err, ErrUncertain) {
-		t.Fatalf("Recover = %v, want ErrUncertain from workspace-b abort", err)
-	}
-	if r.runFenceHolds(finished.WorkspaceID) {
-		t.Fatal("workspace-a remained fenced after its durable run was already complete")
-	}
-	if !r.runFenceHolds(pending.WorkspaceID) {
-		t.Fatal("workspace-b fence cleared after its abort failed")
+	if prompts, _ := f.counts(); prompts != 0 {
+		t.Fatalf("prompts=%d, want 0", prompts)
 	}
 }
 
 func TestClearCompletedRunFenceReadFailureRetainsFinishedRunFence(t *testing.T) {
-	f := newFakeOpenCode(t)
+	f := newFakeModelServer(t)
 	r := openTestRuntime(t, f, t.TempDir(), 1)
 	defer r.Close()
 
@@ -264,17 +197,9 @@ func TestClearCompletedRunFenceReadFailureRetainsFinishedRunFence(t *testing.T) 
 	id := reserveRunningRun(t, r, req)
 	r.fenceWorkspace(req.WorkspaceID)
 
-	// Recover normally holds life exclusively across stop, finish and the final
-	// per-workspace proof. Reconstruct that exact interval here so this test
-	// exercises clearCompletedRunFence after a real durable finish. Renaming the
-	// table is a SQLite test fault for that final authoritative read only; it
-	// does not claim to model an agent or network acknowledgement failure.
 	r.life.Lock()
 	func() {
 		defer r.life.Unlock()
-		if err := r.stopSession(t.Context(), id); err != nil {
-			t.Fatal(err)
-		}
 		out := Result{SessionID: id, State: "interrupted", Error: "execution interrupted; external tool effects may have occurred"}
 		if err := r.finish(t.Context(), req.WorkspaceID, req.SessionKey, req.RequestID, out); err != nil {
 			t.Fatal(err)
@@ -302,7 +227,7 @@ func TestClearCompletedRunFenceReadFailureRetainsFinishedRunFence(t *testing.T) 
 	if err != nil || stored.State != "interrupted" {
 		t.Fatalf("stored run = %+v, %v; want interrupted", stored, err)
 	}
-	if _, prompts, aborts := f.counts(); prompts != 0 || aborts != 1 {
-		t.Fatalf("prompts=%d aborts=%d, want 0,1", prompts, aborts)
+	if prompts, _ := f.counts(); prompts != 0 {
+		t.Fatalf("prompts=%d, want 0", prompts)
 	}
 }

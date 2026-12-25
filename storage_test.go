@@ -3,12 +3,15 @@ package beesuh
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/mrchypark/beesuh/opencode"
+	"github.com/mrchypark/beesuh/model"
 	"github.com/mrchypark/rhiza"
 )
 
@@ -34,13 +37,31 @@ func TestInitStorageReopen(t *testing.T) {
 	if err := errors.Join(db.Close(), lock.Close()); err != nil {
 		t.Fatal(err)
 	}
-	f := newFakeOpenCode(t)
-	r := openTestRuntime(t, f, data, 1)
+	var prompts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prompts.Add(1)
+		completion(w, "ok", "stop")
+	}))
+	defer srv.Close()
+	openNative := func() *Runtime {
+		r, err := Open(ctx, Options{
+			DataDir:       data,
+			BackendID:     "test",
+			MaxConcurrent: 1,
+			Native:        &NativeOptions{Provider: model.Config{BaseURL: srv.URL, APIKey: "k", Model: "m"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r := openNative()
 	defer r.Close()
 	if err := InitStorage(ctx, data); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("init while runtime open: %v", err)
 	}
-	want, err := r.Run(ctx, testRequest("agent", "one", "hello"))
+	req := Request{WorkspaceID: "workspace", SessionKey: "agent", RequestID: "one", Prompt: Prompt{Text: "hello"}}
+	want, err := r.Run(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,22 +71,21 @@ func TestInitStorageReopen(t *testing.T) {
 	if err := InitStorage(ctx, data); err != nil {
 		t.Fatal(err)
 	}
-	r = openTestRuntime(t, f, data, 1)
+	r = openNative()
 	t.Cleanup(func() {
 		if err := r.Close(); err != nil {
 			t.Error(err)
 		}
 	})
-	got, err := r.Run(ctx, testRequest("agent", "one", "hello"))
+	got, err := r.Run(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.RequestID != want.RequestID || got.Output == nil {
 		t.Fatalf("lost stored result: %+v", got)
 	}
-	_, prompts, _ := f.counts()
-	if prompts != 1 {
-		t.Fatalf("replayed %d prompts", prompts)
+	if prompts.Load() != 1 {
+		t.Fatalf("replayed %d prompts", prompts.Load())
 	}
 }
 
@@ -98,8 +118,12 @@ func TestInitStorageLockAndFailures(t *testing.T) {
 	if err := InitStorage(ctx, data); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("init while init open: %v", err)
 	}
-	f := newFakeOpenCode(t)
-	_, err = Open(ctx, Options{DataDir: data, BackendID: "test", MaxConcurrent: 1, OpenCode: opencode.Config{BaseURL: f.server.URL, Directory: "/workspace"}})
+	_, err = Open(ctx, Options{
+		DataDir:       data,
+		BackendID:     "test",
+		MaxConcurrent: 1,
+		Native:        &NativeOptions{Provider: model.Config{BaseURL: "http://127.0.0.1:1/v1", APIKey: "k", Model: "m"}},
+	})
 	if err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("runtime while init open: %v", err)
 	}

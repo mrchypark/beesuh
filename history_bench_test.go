@@ -82,14 +82,7 @@ func historyBenchmarkRuntime(tb testing.TB) *Runtime {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = db.Close() })
-	if err := db.Migrate(context.Background(), []rhiza.Migration{{
-		Version: 1,
-		Name:    "sessions-and-runs",
-		Statements: []rhiza.SQLStatement{
-			{SQL: `CREATE TABLE sessions (workspace TEXT NOT NULL, session_key TEXT NOT NULL, backend TEXT NOT NULL, directory TEXT NOT NULL, profile TEXT NOT NULL, session_id TEXT NOT NULL, active_request TEXT NOT NULL DEFAULT '', PRIMARY KEY(workspace,session_key))`},
-			{SQL: `CREATE TABLE runs (workspace TEXT NOT NULL, request_id TEXT NOT NULL, session_key TEXT NOT NULL, input_hash TEXT NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(workspace,request_id))`},
-		},
-	}, nativeMigration}); err != nil {
+	if err := db.Migrate(context.Background(), storageMigrations()); err != nil {
 		tb.Fatal(err)
 	}
 	return &Runtime{db: db}

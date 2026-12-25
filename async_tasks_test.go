@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/mrchypark/beesuh/auth"
-	"github.com/mrchypark/beesuh/conductor"
 	"github.com/mrchypark/beesuh/model"
+	"github.com/mrchypark/beesuh/toolgateway"
 	"github.com/mrchypark/rhiza"
 )
 
@@ -177,13 +177,13 @@ func TestAsyncEnqueueDeduplicatesAndWorkerUsesRun(t *testing.T) {
 	}
 }
 
-func TestAsyncConductorResolvesCredentialsAtExecution(t *testing.T) {
+func TestAsyncToolGatewayResolvesCredentialsAtExecution(t *testing.T) {
 	const (
-		providerSecret  = "provider-async-canary"
-		conductorSecret = "conductor-async-canary"
-		humanCanary     = "human-async-canary"
+		providerSecret = "provider-async-canary"
+		gatewaySecret  = "gateway-async-canary"
+		humanCanary    = "human-async-canary"
 	)
-	var prepareCalls, providerResolutions, conductorResolutions, modelCalls, effects atomic.Int32
+	var prepareCalls, providerResolutions, gatewayResolutions, modelCalls, effects atomic.Int32
 	modelHeaders := make(chan http.Header, 2)
 	modelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -192,56 +192,39 @@ func TestAsyncConductorResolvesCredentialsAtExecution(t *testing.T) {
 		}
 		modelHeaders <- r.Header.Clone()
 		if modelCalls.Add(1) == 1 {
-			completion(w, "", "tool_calls", model.ToolCall{ID: "emit", Type: "function", Function: model.FunctionCall{Name: "conductor_emit", Arguments: `{"name":"deploy","data":{}}`}})
+			completion(w, "", "tool_calls", model.ToolCall{ID: "emit", Type: "function", Function: model.FunctionCall{Name: "deploy", Arguments: `{}`}})
 			return
 		}
-		completion(w, "async conductor done", "stop")
+		completion(w, "async gateway done", "stop")
 	}))
 	defer modelServer.Close()
 
-	type conductorRequest struct {
-		header http.Header
-		key    string
-		name   string
+	type observedCall struct {
+		secret string
+		scope  toolgateway.ExecutionScope
+		call   toolgateway.Call
 	}
-	observed := make(chan conductorRequest, 1)
-	conductorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/events" {
-			http.NotFound(w, r)
-			return
-		}
-		effects.Add(1)
-		var body struct {
-			Events []struct {
-				Name           string          `json:"name"`
-				IdempotencyKey string          `json:"idempotency_key"`
-				Data           json.RawMessage `json:"data"`
-			} `json:"events"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Events) != 1 {
-			http.Error(w, "invalid event", http.StatusBadRequest)
-			return
-		}
-		event := body.Events[0]
-		observed <- conductorRequest{header: r.Header.Clone(), key: event.IdempotencyKey, name: event.Name}
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true, "events": []any{map[string]any{
-			"execution_id": "fixture-execution", "execution_request_id": event.IdempotencyKey, "status": "queued",
-		}}})
-	}))
-	defer conductorServer.Close()
+	observed := make(chan observedCall, 1)
 
 	r, err := Open(context.Background(), Options{
-		DataDir: t.TempDir(), BackendID: "async-conductor", RequireIdentity: true,
+		DataDir: t.TempDir(), BackendID: "async-gateway", RequireIdentity: true,
 		Authorize: func(context.Context, Principal) error { return nil },
 		ResolveCredential: func(_ context.Context, c Connection) (Credential, error) {
 			switch c.Kind {
 			case "provider":
 				providerResolutions.Add(1)
 				return Credential{APIKey: providerSecret, AccountID: c.UserID}, nil
-			case "conductor":
-				conductorResolutions.Add(1)
-				return Credential{APIKey: conductorSecret, AccountID: c.UserID}, nil
+			case "tool_gateway":
+				gatewayResolutions.Add(1)
+				return Credential{
+					AccountID: c.UserID,
+					ToolExecutor: toolgateway.ExecutorFunc(func(ctx context.Context, call toolgateway.Call) (json.RawMessage, error) {
+						effects.Add(1)
+						scope, _ := toolgateway.ExecutionScopeFromContext(ctx)
+						observed <- observedCall{secret: gatewaySecret, scope: scope, call: call}
+						return json.RawMessage(`{"execution_id":"fixture-execution"}`), nil
+					}),
+				}, nil
 			default:
 				return Credential{}, ErrForbidden
 			}
@@ -258,11 +241,10 @@ func TestAsyncConductorResolvesCredentialsAtExecution(t *testing.T) {
 		Native: &NativeOptions{
 			Providers:       map[string]model.Config{"provider": {BaseURL: modelServer.URL + "/v1", Model: "test", APIKey: "fixed-model-provider-canary"}},
 			DefaultProvider: "provider",
-			Conductors: map[string]conductor.Config{
+			ToolGateways: map[string]toolgateway.Config{
 				"workflow": {
-					BaseURL: conductorServer.URL, Token: "fixed-gateway-canary", RequireScope: true,
-					AllowedEvents: []string{"deploy"},
-					Bindings:      map[string]conductor.Binding{"deploy": {HandlerKey: "payload.echo", HandlerVersion: "1", OperationKey: "payload.echo"}},
+					RequireScope: true,
+					Tools:        []toolgateway.ToolSpec{{Name: "deploy", Mode: toolgateway.ModeMutation}},
 				},
 			},
 		},
@@ -273,25 +255,25 @@ func TestAsyncConductorResolvesCredentialsAtExecution(t *testing.T) {
 	defer r.Close()
 	for _, c := range []Connection{
 		{ID: "alice-model", UserID: "alice", WorkspaceID: "work", Kind: "provider", TargetID: "provider", CredentialRef: "alice-model", State: "ready"},
-		{ID: "alice-conductor", UserID: "alice", WorkspaceID: "work", Kind: "conductor", TargetID: "workflow", CredentialRef: "alice-conductor", State: "ready"},
+		{ID: "alice-gateway", UserID: "alice", WorkspaceID: "work", Kind: "tool_gateway", TargetID: "workflow", CredentialRef: "alice-gateway", State: "ready"},
 	} {
 		if err := r.RegisterConnection(context.Background(), c); err != nil {
 			t.Fatal(err)
 		}
 	}
 	providerResolutions.Store(0)
-	conductorResolutions.Store(0)
+	gatewayResolutions.Store(0)
 
-	req := asyncRequest("alice", "async-conductor", "deploy")
-	req.ConductorConnectionID = "alice-conductor"
+	req := asyncRequest("alice", "async-gateway", "deploy")
+	req.ToolConnectionID = "alice-gateway"
 	if out, err := r.Enqueue(context.WithValue(principalContext("alice"), asyncContextKey{}, humanCanary), req); err != nil || out.State != "queued" {
 		t.Fatalf("enqueue = %#v, %v", out, err)
 	}
-	if prepareCalls.Load() != 1 || providerResolutions.Load() != 0 || conductorResolutions.Load() != 0 || modelCalls.Load() != 0 || effects.Load() != 0 {
-		t.Fatalf("enqueue side effects: prepare=%d provider=%d conductor=%d model=%d effects=%d", prepareCalls.Load(), providerResolutions.Load(), conductorResolutions.Load(), modelCalls.Load(), effects.Load())
+	if prepareCalls.Load() != 1 || providerResolutions.Load() != 0 || gatewayResolutions.Load() != 0 || modelCalls.Load() != 0 || effects.Load() != 0 {
+		t.Fatalf("enqueue side effects: prepare=%d provider=%d gateway=%d model=%d effects=%d", prepareCalls.Load(), providerResolutions.Load(), gatewayResolutions.Load(), modelCalls.Load(), effects.Load())
 	}
 	rows, err := r.query(context.Background(), "SELECT principal || request FROM agent_tasks")
-	if err != nil || len(rows) != 1 || !strings.Contains(rows[0][0].(string), "alice-model") || !strings.Contains(rows[0][0].(string), "alice-conductor") {
+	if err != nil || len(rows) != 1 || !strings.Contains(rows[0][0].(string), "alice-model") || !strings.Contains(rows[0][0].(string), "alice-gateway") {
 		t.Fatalf("stored task = %v, %v", rows, err)
 	}
 
@@ -299,11 +281,11 @@ func TestAsyncConductorResolvesCredentialsAtExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := waitForRun(t, r, "alice", req.RequestID, "succeeded")
-	if !strings.Contains(string(done.Output), "async conductor done") {
+	if !strings.Contains(string(done.Output), "async gateway done") {
 		t.Fatalf("result = %#v", done)
 	}
-	if prepareCalls.Load() != 2 || providerResolutions.Load() != 2 || conductorResolutions.Load() != 1 || modelCalls.Load() != 2 || effects.Load() != 1 {
-		t.Fatalf("execution calls: prepare=%d provider=%d conductor=%d model=%d effects=%d", prepareCalls.Load(), providerResolutions.Load(), conductorResolutions.Load(), modelCalls.Load(), effects.Load())
+	if prepareCalls.Load() != 2 || providerResolutions.Load() != 2 || gatewayResolutions.Load() != 1 || modelCalls.Load() != 2 || effects.Load() != 1 {
+		t.Fatalf("execution calls: prepare=%d provider=%d gateway=%d model=%d effects=%d", prepareCalls.Load(), providerResolutions.Load(), gatewayResolutions.Load(), modelCalls.Load(), effects.Load())
 	}
 
 	for i := int32(0); i < modelCalls.Load(); i++ {
@@ -318,11 +300,11 @@ func TestAsyncConductorResolvesCredentialsAtExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantKey := "beesuh_" + digest([]string{scopedWorkspace, req.SessionKey, req.RequestID, "emit"})
-	if effect.header.Get("Authorization") != "Bearer "+conductorSecret || effect.header.Get("X-Beesuh-User-ID") != "alice" || effect.header.Get("X-Beesuh-Workspace-ID") != "work" || effect.header.Get("X-Beesuh-Connection-ID") != "alice-conductor" || effect.name != "deploy" || effect.key != wantKey {
-		t.Fatalf("conductor request = header:%v name:%q key:%q want:%q", effect.header, effect.name, effect.key, wantKey)
+	if effect.secret != gatewaySecret || effect.scope.UserID != "alice" || effect.scope.WorkspaceID != "work" || effect.scope.ConnectionID != "alice-gateway" || effect.call.ToolName != "deploy" || effect.call.IdempotencyKey != wantKey {
+		t.Fatalf("gateway request = %+v wantKey=%q", effect, wantKey)
 	}
 
-	eventually(t, "completed async conductor task cleanup", func() bool {
+	eventually(t, "completed async gateway task cleanup", func() bool {
 		rows, err := r.query(context.Background(), "SELECT COUNT(*) FROM agent_tasks")
 		return err == nil && rows[0][0].(int64) == 0
 	})
@@ -340,7 +322,7 @@ func TestAsyncConductorResolvesCredentialsAtExecution(t *testing.T) {
 			}
 		}
 	}
-	for _, canary := range []string{providerSecret, conductorSecret, humanCanary, "fixed-model-provider-canary", "fixed-gateway-canary"} {
+	for _, canary := range []string{providerSecret, gatewaySecret, humanCanary, "fixed-model-provider-canary"} {
 		if strings.Contains(stored.String(), canary) {
 			t.Fatalf("task, run, or journal retained %q", canary)
 		}
@@ -797,7 +779,7 @@ func TestClaimRequeuesRunningTaskWithoutRun(t *testing.T) {
 	provider := asyncProvider(t, &calls, "answer", nil, false)
 	r := asyncRuntime(t, t.TempDir(), provider.URL, func(ctx context.Context, _ Principal) (context.Context, error) { return ctx, nil })
 	insertRunningTask(t, r, asyncRequest("alice", "claim-recover", "hello"))
-	task, found, err := r.claimAgentTask(context.Background())
+	task, _, found, err := r.claimAgentTaskFor(context.Background(), nil, true)
 	if err != nil || !found || task.requestID != "claim-recover" || task.state != "running" {
 		t.Fatalf("claim requeue = %#v found=%v err=%v", task, found, err)
 	}

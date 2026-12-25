@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/mrchypark/beesuh/model"
-	"github.com/mrchypark/beesuh/opencode"
 )
 
 func TestNativeAnthropicCacheUsagePersistsPromptAndTotalTokens(t *testing.T) {
@@ -40,7 +39,7 @@ func TestNativeAnthropicCacheUsagePersistsPromptAndTotalTokens(t *testing.T) {
 	if response.Usage != (model.Usage{PromptTokens: 120, CompletionTokens: 5, TotalTokens: 125}) {
 		t.Fatalf("provider usage = %+v", response.Usage)
 	}
-	req := Request{WorkspaceID: "workspace", SessionKey: "session", RequestID: "cached", Prompt: opencode.Prompt{Text: "hello"}}
+	req := Request{WorkspaceID: "workspace", SessionKey: "session", RequestID: "cached", Prompt: Prompt{Text: "hello"}}
 	if _, err := r.Run(ctx, req); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +65,7 @@ func TestNativeAnthropicUsageWithoutCacheRemainsUnchanged(t *testing.T) {
 	defer r.Close()
 
 	ctx := context.Background()
-	req := Request{WorkspaceID: "workspace", SessionKey: "session", RequestID: "uncached", Prompt: opencode.Prompt{Text: "hello"}}
+	req := Request{WorkspaceID: "workspace", SessionKey: "session", RequestID: "uncached", Prompt: Prompt{Text: "hello"}}
 	if _, err := r.Run(ctx, req); err != nil {
 		t.Fatal(err)
 	}

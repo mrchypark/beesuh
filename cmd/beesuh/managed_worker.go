@@ -18,7 +18,7 @@ func workerFlag(name string) bool {
 	switch name {
 	case "service", "service-config", "write-timeout":
 		return true
-	case "managed-worker", "backend", "model", "model-url", "providers", "provider", "system", "skills-dir", "memory", "browser-image", "browser-cdp", "data-dir", "max-turns", "max-context-bytes", "max-output-tokens", "token-budget-policy", "max-concurrent", "max-waiting", "timeout", "retained-runs", "retained-runs-total", "retained-sessions", "retained-sessions-total", "pending-session-creates", "pending-session-creates-total", "retained-connections", "retained-connections-total":
+	case "managed-worker", "model", "model-url", "providers", "provider", "system", "skills-dir", "memory", "browser-image", "browser-cdp", "data-dir", "max-turns", "max-context-bytes", "max-output-tokens", "token-budget-policy", "max-concurrent", "max-waiting", "timeout", "retained-runs", "retained-runs-total", "retained-sessions", "retained-sessions-total", "retained-connections", "retained-connections-total":
 		return true
 	}
 	return false
@@ -76,9 +76,6 @@ func newWorkerGate(ctx context.Context, host *managedsql.Host, inbox inboxAPI, p
 		var api http.Handler
 		if g.identity {
 			api, err = httpapi.NewAuthenticated(rt, cfg.service.authenticate)
-			if err == nil {
-				api = cfg.service.discoveryHandler(rt, api)
-			}
 		} else {
 			api, err = httpapi.New(rt, string(token))
 		}

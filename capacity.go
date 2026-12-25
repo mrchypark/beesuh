@@ -14,10 +14,9 @@ const journalRecordsPerRun = 256
 // CapacityLimits bounds retained durable records. Zero selects the finite
 // defaults. Negative values are rejected by Open.
 type CapacityLimits struct {
-	RunsPerWorkspace, RunsGlobal                     int
-	SessionsPerWorkspace, SessionsGlobal             int
-	PendingCreatesPerWorkspace, PendingCreatesGlobal int
-	ConnectionsPerWorkspace, ConnectionsGlobal       int
+	RunsPerWorkspace, RunsGlobal               int
+	SessionsPerWorkspace, SessionsGlobal       int
+	ConnectionsPerWorkspace, ConnectionsGlobal int
 }
 
 func (c CapacityLimits) withDefaults() CapacityLimits {
@@ -33,12 +32,6 @@ func (c CapacityLimits) withDefaults() CapacityLimits {
 	if c.SessionsGlobal == 0 {
 		c.SessionsGlobal = 10000
 	}
-	if c.PendingCreatesPerWorkspace == 0 {
-		c.PendingCreatesPerWorkspace = 1000
-	}
-	if c.PendingCreatesGlobal == 0 {
-		c.PendingCreatesGlobal = 10000
-	}
 	if c.ConnectionsPerWorkspace == 0 {
 		c.ConnectionsPerWorkspace = 1000
 	}
@@ -49,7 +42,7 @@ func (c CapacityLimits) withDefaults() CapacityLimits {
 }
 
 func (c CapacityLimits) valid() bool {
-	return c.RunsPerWorkspace >= 0 && c.RunsGlobal >= 0 && c.SessionsPerWorkspace >= 0 && c.SessionsGlobal >= 0 && c.PendingCreatesPerWorkspace >= 0 && c.PendingCreatesGlobal >= 0 && c.ConnectionsPerWorkspace >= 0 && c.ConnectionsGlobal >= 0
+	return c.RunsPerWorkspace >= 0 && c.RunsGlobal >= 0 && c.SessionsPerWorkspace >= 0 && c.SessionsGlobal >= 0 && c.ConnectionsPerWorkspace >= 0 && c.ConnectionsGlobal >= 0
 }
 
 // CapacityError reports a retained resource that reached its configured limit.
@@ -65,11 +58,6 @@ func (e *CapacityError) Error() string {
 func (e *CapacityError) Unwrap() error { return ErrCapacity }
 
 func (r *Runtime) CapacityLimits() CapacityLimits { return r.capacity }
-
-var capacityMigration = rhiza.Migration{Version: 12, Name: "capacity-run-reservations", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE TABLE capacity_run_reservations (workspace TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY(workspace,request_id))`},
-	{SQL: `CREATE INDEX journal_request ON journal(workspace,request_id)`},
-}}
 
 func capacityRejected(err error) bool {
 	var rejected storageMutationError
@@ -102,24 +90,19 @@ func (r *Runtime) startRun(ctx context.Context, req Request, hash string) error 
 	return err
 }
 
-func (r *Runtime) insertSession(ctx context.Context, req Request, id string, pending bool) error {
-	if pending {
-		// The intent already reserved this mapping slot before any remote create.
-		// Consume it with the mapping. A later cleanup failure must not leave both
-		// records claiming one session slot, and a failed mapping keeps the intent.
-		return r.mutate(ctx, []rhiza.SQLStatement{
-			{SQL: `INSERT INTO sessions(workspace,session_key,backend,directory,profile,session_id) VALUES(?,?,?,?,?,?)`, Args: []any{req.WorkspaceID, req.SessionKey, r.opts.BackendID, r.opts.OpenCode.Directory, r.profile, id}, ExpectedRowsAffected: one()},
-			{SQL: `DELETE FROM pending_session_creates WHERE workspace=? AND session_key=? AND phase=?`, Args: []any{req.WorkspaceID, req.SessionKey, pendingPhaseCreating}, ExpectedRowsAffected: one()},
-		})
+func (r *Runtime) insertSession(ctx context.Context, req Request, id string) error {
+	profile, err := r.profileFor(req)
+	if err != nil {
+		return err
 	}
 	sql := `INSERT INTO sessions(workspace,session_key,backend,directory,profile,session_id)
-SELECT ?,?,?,?,?,?
-WHERE (SELECT COUNT(*) FROM sessions WHERE workspace=?) + (SELECT COUNT(*) FROM pending_session_creates WHERE workspace=?) < ?
-  AND (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM pending_session_creates) < ?`
-	args := []any{req.WorkspaceID, req.SessionKey, r.opts.BackendID, r.opts.OpenCode.Directory, r.profile, id, req.WorkspaceID, req.WorkspaceID, r.capacity.SessionsPerWorkspace, r.capacity.SessionsGlobal}
-	err := r.mutate(ctx, []rhiza.SQLStatement{{SQL: sql, Args: args, ExpectedRowsAffected: one()}})
+SELECT ?,?,?,'',?,?
+WHERE (SELECT COUNT(*) FROM sessions WHERE workspace=?) < ?
+  AND (SELECT COUNT(*) FROM sessions) < ?`
+	args := []any{req.WorkspaceID, req.SessionKey, r.opts.BackendID, profile, id, req.WorkspaceID, r.capacity.SessionsPerWorkspace, r.capacity.SessionsGlobal}
+	err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: sql, Args: args, ExpectedRowsAffected: one()}})
 	if capacityRejected(err) {
-		return r.capacityError(ctx, "sessions", req.WorkspaceID, r.capacity.SessionsPerWorkspace, r.capacity.SessionsGlobal, "sessions", "pending_session_creates")
+		return r.capacityError(ctx, "sessions", req.WorkspaceID, r.capacity.SessionsPerWorkspace, r.capacity.SessionsGlobal, "sessions", "")
 	}
 	return err
 }
@@ -146,53 +129,23 @@ func (r *Runtime) journalSpace(ctx context.Context, req Request, need int) error
 	return nil
 }
 
-func (r *Runtime) reservePendingCreate(ctx context.Context, req Request, token string) error {
-	err := r.mutate(ctx, []rhiza.SQLStatement{{SQL: `INSERT INTO pending_session_creates(workspace,session_key,ownership_token,backend,directory,profile,phase,remote_id,recorded_at)
-SELECT ?,?,?,?,?,?,?,'',?
-WHERE (SELECT COUNT(*) FROM pending_session_creates WHERE workspace=?) < ?
-  AND (SELECT COUNT(*) FROM pending_session_creates) < ?
-  AND (SELECT COUNT(*) FROM sessions WHERE workspace=?) + (SELECT COUNT(*) FROM pending_session_creates WHERE workspace=?) < ?
-  AND (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM pending_session_creates) < ?
-ON CONFLICT(workspace,session_key) DO NOTHING`, Args: []any{req.WorkspaceID, req.SessionKey, token, r.opts.BackendID, r.opts.OpenCode.Directory, r.profile, pendingPhaseCreating, time.Now().Unix(), req.WorkspaceID, r.capacity.PendingCreatesPerWorkspace, r.capacity.PendingCreatesGlobal, req.WorkspaceID, req.WorkspaceID, r.capacity.SessionsPerWorkspace, r.capacity.SessionsGlobal}, ExpectedRowsAffected: one()}})
-	if capacityRejected(err) {
-		// DO NOTHING can also lose to another writer for this same intent.
-		// That row already owns capacity; pendingCreateToken will re-read and
-		// use its durable token rather than the caller's discarded token.
-		existing, queryErr := r.query(ctx, `SELECT 1 FROM pending_session_creates WHERE workspace=? AND session_key=?`, req.WorkspaceID, req.SessionKey)
-		if queryErr != nil {
-			return errors.Join(err, queryErr)
-		}
-		if len(existing) != 0 {
-			return nil
-		}
-		rows, queryErr := r.query(ctx, `SELECT
- (SELECT COUNT(*) FROM pending_session_creates WHERE workspace=?),
- (SELECT COUNT(*) FROM pending_session_creates)`, req.WorkspaceID)
-		if queryErr != nil {
-			return errors.Join(err, queryErr)
-		}
-		if len(rows) == 1 && rows[0][0].(int64) < int64(r.capacity.PendingCreatesPerWorkspace) && rows[0][1].(int64) < int64(r.capacity.PendingCreatesGlobal) {
-			return r.capacityError(ctx, "sessions", req.WorkspaceID, r.capacity.SessionsPerWorkspace, r.capacity.SessionsGlobal, "sessions", "pending_session_creates")
-		}
-		return r.capacityError(ctx, "pending session creates", req.WorkspaceID, r.capacity.PendingCreatesPerWorkspace, r.capacity.PendingCreatesGlobal, "pending_session_creates", "")
+func (r *Runtime) capacityError(ctx context.Context, resource, workspace string, perWorkspace, global int, table, aux string) error {
+	wsSQL := "SELECT COUNT(*) FROM " + table + " WHERE workspace=?"
+	allSQL := "SELECT COUNT(*) FROM " + table
+	args := []any{workspace}
+	if aux != "" {
+		wsSQL += " + (SELECT COUNT(*) FROM " + aux + " WHERE workspace=?)"
+		allSQL += " + (SELECT COUNT(*) FROM " + aux + ")"
+		args = append(args, workspace)
 	}
-	return err
-}
-
-func (r *Runtime) capacityError(ctx context.Context, resource, workspace string, perWorkspace, global int, primary, extra string) error {
-	globalSQL := `SELECT COUNT(*) FROM ` + primary
-	if extra != "" {
-		globalSQL += ` UNION ALL SELECT COUNT(*) FROM ` + extra
-	}
-	rows, err := r.query(ctx, globalSQL)
-	if err == nil {
-		var total int64
-		for _, row := range rows {
-			total += row[0].(int64)
-		}
-		if total >= int64(global) {
+	rows, err := r.query(ctx, "SELECT ("+wsSQL+"), ("+allSQL+")", args...)
+	if err == nil && len(rows) == 1 {
+		if rows[0][1].(int64) >= int64(global) {
 			return &CapacityError{Resource: resource + " global", Limit: global}
 		}
+		if rows[0][0].(int64) >= int64(perWorkspace) {
+			return &CapacityError{Resource: resource, Limit: perWorkspace}
+		}
 	}
-	return &CapacityError{Resource: resource + " per workspace", Limit: perWorkspace}
+	return &CapacityError{Resource: resource, Limit: perWorkspace}
 }

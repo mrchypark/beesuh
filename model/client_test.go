@@ -23,7 +23,7 @@ func TestCompleteRequestShape(t *testing.T) {
 		if string(body["model"]) != `"local"` || len(body["tools"]) == 0 || len(body["response_format"]) == 0 {
 			t.Fatalf("missing expected request fields: %v", body)
 		}
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call_1","type":"function","function":{"name":"conductor_emit","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call_1","type":"function","function":{"name":"external_action","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`))
 	}))
 	defer server.Close()
 	c, err := New(Config{BaseURL: server.URL + "/v1", APIKey: "secret", Model: "local"})
@@ -32,7 +32,7 @@ func TestCompleteRequestShape(t *testing.T) {
 	}
 	out, err := c.Complete(context.Background(), Request{
 		Messages: []Message{{Role: "user", Content: "hi"}},
-		Tools:    []Tool{{Type: "function", Function: Function{Name: "conductor_emit", Parameters: json.RawMessage(`{"type":"object"}`)}}},
+		Tools:    []Tool{{Type: "function", Function: Function{Name: "external_action", Parameters: json.RawMessage(`{"type":"object"}`)}}},
 		Schema:   json.RawMessage(`{"type":"object"}`), MaxTokens: 12,
 	})
 	if err != nil {

@@ -19,7 +19,6 @@ import (
 
 	"github.com/mrchypark/beesuh"
 	"github.com/mrchypark/beesuh/auth"
-	"github.com/mrchypark/beesuh/compos"
 )
 
 const (
@@ -33,11 +32,10 @@ const (
 const WriteBudget = responseWriteTimeout
 
 type handler struct {
-	runtime        *beesuh.Runtime
-	token          [sha256.Size]byte
-	authenticate   func(*http.Request) (beesuh.Principal, error)
-	composProducer func(context.Context, beesuh.Principal) error
-	identity       bool
+	runtime      *beesuh.Runtime
+	token        [sha256.Size]byte
+	authenticate func(*http.Request) (beesuh.Principal, error)
+	identity     bool
 }
 
 type chatRequest struct {
@@ -46,13 +44,12 @@ type chatRequest struct {
 	RequestID             string `json:"request_id"`
 	Provider              string `json:"provider,omitempty"`
 	ConnectionID          string `json:"connection_id,omitempty"`
-	ConductorConnectionID string `json:"conductor_connection_id,omitempty"`
+	ToolConnectionID string `json:"tool_connection_id,omitempty"`
 	Message               string `json:"message"`
 }
 
 // New returns the direct user conversation API. The token must be supplied as
-// an HTTP Authorization header using the Bearer scheme. It does not permit
-// Compos executions.
+// an HTTP Authorization header using the Bearer scheme.
 func New(runtime *beesuh.Runtime, token string) (http.Handler, error) {
 	if runtime == nil {
 		return nil, errors.New("httpapi: runtime is required")
@@ -68,23 +65,8 @@ func New(runtime *beesuh.Runtime, token string) (http.Handler, error) {
 
 // NewAuthenticated exposes the user-facing API behind the service's existing
 // authentication. The callback is the only identity boundary: request bodies
-// and headers never establish a user or workspace. It does not permit Compos
-// executions.
+// and headers never establish a user or workspace.
 func NewAuthenticated(runtime *beesuh.Runtime, authenticate func(*http.Request) (beesuh.Principal, error)) (http.Handler, error) {
-	return newAuthenticated(runtime, authenticate, nil)
-}
-
-// NewAuthenticatedWithComposProducer exposes the service API and permits
-// /v1/compos only when authorizeCompos authorizes the authenticated producer.
-// The callback must check the principal's current producer permission.
-func NewAuthenticatedWithComposProducer(runtime *beesuh.Runtime, authenticate func(*http.Request) (beesuh.Principal, error), authorizeCompos func(context.Context, beesuh.Principal) error) (http.Handler, error) {
-	if authorizeCompos == nil {
-		return nil, errors.New("httpapi: Compos producer authorization callback is required")
-	}
-	return newAuthenticated(runtime, authenticate, authorizeCompos)
-}
-
-func newAuthenticated(runtime *beesuh.Runtime, authenticate func(*http.Request) (beesuh.Principal, error), composProducer func(context.Context, beesuh.Principal) error) (http.Handler, error) {
 	if runtime == nil {
 		return nil, errors.New("httpapi: runtime is required")
 	}
@@ -94,13 +76,12 @@ func newAuthenticated(runtime *beesuh.Runtime, authenticate func(*http.Request) 
 	if authenticate == nil {
 		return nil, errors.New("httpapi: authentication callback is required")
 	}
-	return newHandler(handler{runtime: runtime, authenticate: authenticate, composProducer: composProducer, identity: true}), nil
+	return newHandler(handler{runtime: runtime, authenticate: authenticate, identity: true}), nil
 }
 
 func newHandler(h handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat", h.chat)
-	mux.HandleFunc("POST /v1/compos", h.compos)
 	mux.HandleFunc("GET /v1/status", h.status)
 	mux.HandleFunc("GET /v1/providers", h.providers)
 	mux.HandleFunc("GET /v1/history", h.history)
@@ -131,7 +112,7 @@ func (h handler) chat(w http.ResponseWriter, r *http.Request) {
 		RequestID:             in.RequestID,
 		Provider:              in.Provider,
 		ConnectionID:          in.ConnectionID,
-		ConductorConnectionID: in.ConductorConnectionID,
+		ToolConnectionID: in.ToolConnectionID,
 		Prompt:                beesuh.Prompt{Text: in.Message},
 	}
 	if wantsAsync(r) {
@@ -143,40 +124,6 @@ func (h handler) chat(w http.ResponseWriter, r *http.Request) {
 		if out.State == "" {
 			out.State = "failed"
 		}
-		h.fail(w, err, out)
-		return
-	}
-	h.write(w, http.StatusOK, out)
-}
-
-func (h handler) compos(w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Vary", "Prefer")
-	producer, ok := beesuh.PrincipalFromContext(r.Context())
-	if !h.identity || !ok || h.composProducer == nil || h.composProducer(r.Context(), producer) != nil {
-		h.fail(w, beesuh.ErrForbidden, beesuh.Result{State: "failed"})
-		return
-	}
-	query := r.URL.Query()
-	session, provider := query.Get("session_key"), query.Get("provider")
-	connection, conductorConnection := query.Get("connection_id"), query.Get("conductor_connection_id")
-	if !validComposQuery(query) || !validID(session) || (provider != "" && !validID(provider)) || (connection != "" && !validID(connection)) || (conductorConnection != "" && !validID(conductorConnection)) {
-		h.fail(w, beesuh.ErrInvalidInput, beesuh.Result{State: "failed"})
-		return
-	}
-	in, err := compos.Decode(r.Body, session)
-	if err != nil {
-		h.fail(w, errors.Join(beesuh.ErrInvalidInput, err), beesuh.Result{State: "failed"})
-		return
-	}
-	in.Provider = provider
-	in.ConnectionID = connection
-	in.ConductorConnectionID = conductorConnection
-	if wantsAsync(r) {
-		h.enqueue(w, r, in)
-		return
-	}
-	out, err := h.runtime.Run(r.Context(), in)
-	if err != nil {
 		h.fail(w, err, out)
 		return
 	}
@@ -346,7 +293,7 @@ func validate(in chatRequest) error {
 	if in.Provider != "" && !validID(in.Provider) {
 		return errors.New("httpapi: provider must be at most 256 bytes, without NUL")
 	}
-	if (in.ConnectionID != "" && !validID(in.ConnectionID)) || (in.ConductorConnectionID != "" && !validID(in.ConductorConnectionID)) {
+	if (in.ConnectionID != "" && !validID(in.ConnectionID)) || (in.ToolConnectionID != "" && !validID(in.ToolConnectionID)) {
 		return errors.New("httpapi: connection IDs must be at most 256 bytes, without NUL")
 	}
 	if strings.TrimSpace(in.Message) == "" {
@@ -356,23 +303,6 @@ func validate(in chatRequest) error {
 		return errors.New("httpapi: message exceeds 256 KiB")
 	}
 	return nil
-}
-
-func validComposQuery(query map[string][]string) bool {
-	if len(query["session_key"]) != 1 {
-		return false
-	}
-	for key, values := range query {
-		if len(values) != 1 {
-			return false
-		}
-		switch key {
-		case "session_key", "provider", "connection_id", "conductor_connection_id":
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 func validID(value string) bool {

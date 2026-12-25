@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/mrchypark/beesuh/model"
-	"github.com/mrchypark/beesuh/opencode"
 	"github.com/mrchypark/rhiza"
 )
 
@@ -103,7 +102,7 @@ func TestHAThreeVotersReplicateAndSurviveOneNodeLoss(t *testing.T) {
 			t.Fatalf("node %s did not open", nodes[i])
 		}
 	}
-	request := Request{WorkspaceID: "ha", SessionKey: "shared", RequestID: "one", Prompt: opencode.Prompt{Text: "hello"}}
+	request := Request{WorkspaceID: "ha", SessionKey: "shared", RequestID: "one", Prompt: Prompt{Text: "hello"}}
 	if _, err := runtimes[0].Run(ctx, request); err != nil {
 		t.Fatal(err)
 	}

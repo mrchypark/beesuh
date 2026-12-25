@@ -64,6 +64,15 @@ type managedRuntimeDB struct {
 
 func (d *managedRuntimeDB) Close() error { d.closed.Store(true); return nil }
 
+func (d *managedRuntimeDB) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	if w, ok := d.host.(interface {
+		WatchTables(...string) (<-chan uint64, func(), error)
+	}); ok {
+		return w.WatchTables(tables...)
+	}
+	return nil, func() {}, errors.New("beesuh: managed host does not support WatchTables")
+}
+
 func (d *managedRuntimeDB) checkOwner(ctx context.Context) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()

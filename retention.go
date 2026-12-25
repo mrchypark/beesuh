@@ -1,25 +1,6 @@
 package beesuh
 
-import (
-	"context"
-
-	"github.com/mrchypark/rhiza"
-)
-
-// retentionMigration adds the access path for direct request lookup. Pending
-// uncertain effects are deliberately excluded from any expiry operation.
-var retentionMigration = rhiza.Migration{Version: 7, Name: "retention-inspection", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE INDEX uncertain_effects_request ON uncertain_effects(workspace,request_id,effect_key)`},
-}}
-
-// runsHistoryIndexMigration backs nativeHistory, which filters runs by
-// workspace, session and terminal state. The runs primary key is only
-// (workspace,request_id), so without this index that lookup scanned every
-// retained run: the benchmark in docs/history-scaling-benchmark.md measured
-// 0.5ms at 1k unrelated runs growing to 24ms at 100k.
-var runsHistoryIndexMigration = rhiza.Migration{Version: 9, Name: "runs-history-index", Statements: []rhiza.SQLStatement{
-	{SQL: `CREATE INDEX runs_workspace_session_state ON runs(workspace,session_key,state)`},
-}}
+import "context"
 
 // UncertainEffect is the durable, non-secret record used for reconciliation.
 type UncertainEffect struct {

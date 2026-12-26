@@ -2,7 +2,7 @@
 # Read-only. Run from a Beesuh checkout with the pinned Go module cached.
 set -eu
 context=${1:?explicit Kubernetes context required}
-version=v0.54.2
+version=v0.55.0
 chart="$(go env GOMODCACHE)/github.com/mrchypark/rhiza@$version/deploy/helm/rhiza-operator"
 test "$(yq '.appVersion' "$chart/Chart.yaml")" = "$version"
 result=0

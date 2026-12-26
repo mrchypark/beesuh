@@ -5,8 +5,8 @@
 기존 바이너리와 원본을 보존하고 논리적 내보내기 및 새 DataDir로의 가져오기를
 별도로 검증하세요. 이 변경에는 자동 데이터 변환기가 포함되지 않습니다.
 
-현재 소스는 Rhiza v0.40.0을 사용합니다. 아래 v0.30.3 기반 검증은 과거
-결과이며 현 버전의 업그레이드 검증이 아닙니다. [현재 평가](rhiza-0.40.0-assessment.md)를 확인하세요.
+현재 소스는 Rhiza v0.55.0을 사용합니다. 아래 v0.30.3 기반 검증은 과거
+결과이며 현 버전의 업그레이드 검증이 아닙니다. 이전 평가는 [v0.40.0 통합 평가](rhiza-0.40.0-assessment.md)를 확인하세요.
 
 이 문서는 Beesuh의 Rhiza 임베디드 런타임을 단일 프로세스로 운영하는 방법을 설명합니다.
 로컬 CLI, Docker, Kubernetes의 영속 볼륨 운영을 다룹니다. HA는 `-rhiza-env`와
@@ -15,7 +15,7 @@ Rhiza의 다중 voter/object-store 설정으로 사용할 수 있으며, 아래 
 
 ## 런타임과 저장 경로
 
-Beesuh는 Rhiza v0.40.0의 `rhiza.Open`을 호출하며,
+Beesuh는 Rhiza v0.55.0의 `rhiza.Open`을 호출하며,
 `NodeID`는 `beesuh`, `PeerAddr`는 `127.0.0.1:0`입니다. 피어 주소는 루프백의
 임시 포트이며 외부 서비스 주소로 사용하지 않습니다. `LocalArchive`와 `ObjStore`는
 설정하지 않습니다. 기본 `Local:false`는 단일 멤버 임베디드 voter 구성이며,

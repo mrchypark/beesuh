@@ -4,16 +4,15 @@ Beesuh is an independent Go runtime. Native CLI and `/v1/chat` call the configur
 model provider directly, preserving conversations and runs in Rhiza. Optional
 memory and static skills run locally. Tests use
 local HTTP fixtures and disposable Rhiza directories; no sibling application
-packages, databases, or deployment are imported. The module pins [Rhiza v0.40.0](rhiza-0.40.0-assessment.md).
-Earlier Local and Kiri results are historical, not v0.40.0 recovery tests.
+packages, databases, or deployment are imported. The module pins Rhiza v0.55.0
+(see [historical v0.40.0 assessment](rhiza-0.40.0-assessment.md) for earlier recovery notes).
 Optional untracked `go.work` files can select
 the user-requested local Rhiza checkout during development.
 
-Compos and Conductor services are unavailable in the current environment. Retained
-adapter packages, flags, endpoints, and `examples/compos-input.json` are compatibility
-code and regression fixtures, not standalone setup requirements. The TypeScript
-examples under `examples/opencode/` are also retained for regression coverage;
-they are not installation guidance for an available external service.
+Beesuh core is product-neutral: external tool gateways, chatroom bridges, and
+artifact/archive sinks are wired by the host application through Go interfaces
+(`toolgateway`, `chatroom`, `ArchiveSink`, `PrepareAsync`) without coupling
+Beesuh to specific external services.
 
 ## Identity and external credentials
 

@@ -112,8 +112,8 @@ SELECT ?,?,?,?,?,?,?,?,?
 WHERE (SELECT COUNT(*) FROM connections WHERE organization_id=? AND workspace_id=?) < ?
   AND (SELECT COUNT(*) FROM connections) < ?`, Args: []any{c.ID, c.UserID, c.WorkspaceID, c.Kind, c.TargetID, c.CredentialRef, c.State, c.Generation, c.OrganizationID, c.OrganizationID, c.WorkspaceID, r.capacity.ConnectionsPerWorkspace, r.capacity.ConnectionsGlobal}, ExpectedRowsAffected: one()}}
 	if c.State == "revoked" {
-		// Trusted provisioning declares an already-terminal connection, just as
-		// the legacy backfill does. Persist confirmation in the same transaction.
+		// Trusted provisioning declares an already-terminal connection.
+		// Persist confirmation in the same transaction.
 		statements = append(statements, rhiza.SQLStatement{SQL: `INSERT INTO connection_revocations(connection_id,generation,state) VALUES(?,?,'confirmed')`, Args: []any{c.ID, c.Generation}})
 	}
 	err = r.mutate(ctx, statements)

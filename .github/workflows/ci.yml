@@ -100,7 +100,7 @@ jobs:
             grep -F -- "--- FAIL: TestRhizaQueryCancellationKeepsHTTPCategory/$mode (" "$work/baseline-query.log"
           done
           test "$(grep -c 'Query lost context cause:' "$work/baseline-query.log")" -eq 2
-      - name: Retained local data from Rhiza v0.38.0 to v0.54.2
+      - name: Retained local data from Rhiza v0.38.0 to v0.55.0
         shell: sh
         run: |
           set -eu
@@ -114,32 +114,19 @@ jobs:
           trap cleanup_seed EXIT
           cp go.mod "$work/seed.mod"
           cp go.sum "$work/seed.sum"
-          go mod edit -modfile="$work/seed.mod" -require=github.com/mrchypark/rhiza@v0.38.0
-          go mod download -modfile="$work/seed.mod" github.com/mrchypark/rhiza
+          go mod edit -modfile="$work/seed.mod" -require=github.com/mrchypark/rhiza@v0.38.0 -require=github.com/mrchypark/latticedb-go@v0.18.0
+          go mod download -modfile="$work/seed.mod" github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go
           seed=$(go list -mod=readonly -modfile="$work/seed.mod" -m -f '{{.Version}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
           candidate=$(go list -mod=readonly -m -f '{{.Version}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
           printf 'Rhiza seed=%s verify=%s\n' "$seed" "$candidate"
           test "$seed" = "$(printf '%s\n' v0.38.0 v0.18.0)"
-          test "$candidate" = "$(printf '%s\n' v0.54.2 v0.18.0)"
+          test "$candidate" = "$(printf '%s\n' v0.55.0 v0.19.0)"
           # The normal suite separately verifies a same-version crash and reopen.
           go test -mod=readonly -modfile="$work/seed.mod" -c -o "$work/seed.test" .
           BEESUH_RECOVERY_SEED_BINARY="$work/seed.test" go test -mod=readonly -count=1 -timeout 120s -v -run '^TestSingleNodeDurableRecovery$' . >"$work/reopen.log" 2>&1
           cat "$work/reopen.log"
           grep -F 'killed with SIGKILL and reaped; reopening same DataDir' "$work/reopen.log"
           grep -F 'committed run and exact journal preserved; replay dispatched zero model calls; new run used recovered history' "$work/reopen.log"
-
-  opencode-plugin:
-    needs: release-ref
-    name: opencode plugin (bun)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.release-ref.outputs.sha || github.sha }}
-      - uses: oven-sh/setup-bun@v2
-      - name: bun test
-        working-directory: examples/opencode
-        run: bun test
 
   docker-check:
     needs: release-ref
@@ -182,7 +169,7 @@ jobs:
           if-no-files-found: ignore
 
   docker-publish:
-    needs: [release-ref, go, opencode-plugin, docker-check]
+    needs: [release-ref, go, docker-check]
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     name: docker publish (${{ matrix.objstore_tags || 'base' }})
     runs-on: ubuntu-latest

@@ -9,10 +9,10 @@ voter in process. Do not apply this directory's Local StatefulSet or add a
 database sidecar. Three Ready Pods do not by themselves prove quorum or
 application failover. Check voter membership and cross-Pod linearizable reads.
 
-### Rhiza v0.54.2 deployment checks
+### Rhiza v0.55.0 deployment checks
 
 Match the Beesuh binary's Rhiza dependency, Operator and profile `InitImage`
-to v0.54.2. Stop if a template or historical recipe still selects an older version.
+to v0.55.0. Stop if a template or historical recipe still selects an older version.
 Verify the installed CRDs and RBAC with the administrator and confirm that
 only one Operator watches the target namespace. Do not modify shared CRDs
 or another application's watcher. Use a dedicated namespace, private runtime
@@ -105,7 +105,7 @@ the PVC profile below can be converted to managed mode by scaling replicas.
 
 ## Local single-node profile
 
-Current source uses Rhiza v0.54.2; the v0.30.3 and image-validation details below
+Current source uses Rhiza v0.55.0; the v0.30.3 and image-validation details below
 are historical and do not establish the current source or image's Kubernetes
 runtime, PVC recovery, or upgrade behavior. See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 

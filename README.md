@@ -45,7 +45,7 @@ go run ./cmd/beesuh \
 
 ### 기존 Rhiza 데이터의 업그레이드
 
-현재 [go.mod](go.mod)는 Rhiza v0.54.2를 사용합니다. 이전 버전의 로컬 복구와 운영 제약은 [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)를
+현재 [go.mod](go.mod)는 Rhiza v0.55.0을 사용합니다. 이전 버전의 로컬 복구와 운영 제약은 [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)를
 참고하세요. 같은 Beesuh 소스로 v0.38.0 데이터를 만든 뒤
 SIGKILL하고 v0.40.0에서 다시 여는 로컬 검사는 통과했습니다. 다만 v0.40.0의 압축·
 inline archive tail은 새 클러스터용 선택 기능이며 이전 리더가 열 수 없습니다.
@@ -472,9 +472,8 @@ GOWORK=off go vet ./...
 GOWORK=off go build ./cmd/beesuh
 ```
 
-Go 코드는 `gofmt`로 정리합니다. OpenCode 플러그인 예제를 수정한다면 Bun이
-설치된 환경에서 `(cd examples/opencode && bun test)`도 실행하세요.
-CI는 Go 검사, 플러그인 검사, 컨테이너 빌드·실행 검사를 수행합니다.
+Go 코드는 `gofmt`로 정리합니다.
+CI는 Go 검사(`gofmt`, `go vet`, `go test`, `go test -race`), Rhiza 업그레이드 호환 검사, 컨테이너 빌드·실행 검사를 수행합니다.
 
 ## 라이선스
 

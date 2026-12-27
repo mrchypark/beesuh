@@ -9,7 +9,7 @@ one Pod. The [Kiri worker test](../../../docs/kiri-beesuh-worker-2026-12-15.md)
 used a single container with Lightpanda; the base worker sample omits CDP.
 For browser tools, see the [single-container build and overlay](browser-worker/).
 
-Use the v0.55.0 Operator, init image and Go SDK together. The [cluster](cluster.yaml)
+Use the v0.55.1 Operator, init image and Go SDK together. The [cluster](cluster.yaml)
 runs three embedded voters, not three independent chat workers. Follow the
 [Kiri setup and measured recovery](../../../docs/kiri-beesuh-verified-2026-12-15.md)
 for the namespace-scoped operator, CRDs, RBAC and isolated storage prerequisites.
@@ -44,7 +44,7 @@ linearizable reads across Pods. Do not expose the operator token to tenants.
 Deleting this CR alone leaves orphaned resources; clean up the dedicated
 namespace, test-only cluster bindings and disposable storage separately.
 
-## Optional Rhiza v0.55.0 settings
+## Optional Rhiza v0.55.1 settings
 
 - **`TmpSizeLimitMiB`**: Explicitly caps the `/tmp` `emptyDir` volume (default `256`, max `8192` MiB) to prevent ephemeral-storage evictions during large checkpoints or worker runs.
 - **`objstore_archive_inline` (`inline-s2-v1`)**: New clusters only (requires `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` / `objstore_archive_compression: true`). Reduces S3 object count and transfer size, but older leaders cannot read inline archives. Do not enable on existing clusters.

@@ -37,45 +37,47 @@ func closeWithError(err *error, close func() error) {
 
 func run() (err error) {
 	var (
-		dataDir             = flag.String("data-dir", ".beesuh", "Rhiza data directory")
-		rhizaEnv            = flag.Bool("rhiza-env", false, "load Rhiza cluster and object-store settings from RHIZA_* environment variables")
-		storageInit         = flag.Bool("storage-init", false, "initialize and validate retained local Rhiza storage without starting services; main uses the same -data-dir")
-		backendID           = flag.String("backend-id", "local", "runtime backend identity")
-		session             = flag.String("session", "", "required logical session key")
-		message             = flag.String("message", "", "direct user message")
-		workspaceID         = flag.String("workspace", "", "workspace ID for a direct message")
-		requestID           = flag.String("request-id", "", "request ID for a direct message")
-		maxConcurrent       = flag.Int("max-concurrent", 4, "maximum concurrent sessions")
-		maxWaiting          = flag.Int("max-waiting", 32, "maximum queued requests")
-		retainedRuns        = flag.Int("retained-runs", 10000, "maximum retained runs per workspace")
-		totalRuns           = flag.Int("retained-runs-total", 100000, "maximum retained runs in the data directory")
-		retainedSessions    = flag.Int("retained-sessions", 1000, "maximum retained sessions per workspace")
-		totalSessions       = flag.Int("retained-sessions-total", 10000, "maximum retained sessions in the data directory")
-		retainedConnections = flag.Int("retained-connections", 1000, "maximum retained connections per workspace")
-		totalConnections    = flag.Int("retained-connections-total", 10000, "maximum retained connections in the data directory")
-		timeout             = flag.Duration("timeout", 5*time.Minute, "maximum request duration")
-		recoverOnly         = flag.Bool("recover", false, "abort and reconcile uncertain owned sessions")
-		providersFile       = flag.String("providers", "", "native provider registry file")
-		providerID          = flag.String("provider", "", "native provider ID from -providers")
-		modelName           = flag.String("model", os.Getenv("BEESUH_MODEL"), "native model ID")
-		modelURL            = flag.String("model-url", os.Getenv("BEESUH_MODEL_URL"), "native OpenAI-compatible model URL")
-		system              = flag.String("system", "", "native system prompt")
-		skillsDir           = flag.String("skills-dir", "", "native skills directory")
-		memory              = flag.Bool("memory", false, "enable native durable memory")
-		browserImage        = flag.String("browser-image", "", "enable operator-only browser with a trusted Lightpanda image pinned by digest")
-		browserCDP          = flag.String("browser-cdp", "", "operator-only trusted Lightpanda WebSocket endpoint")
-		maxTurns            = flag.Int("max-turns", 12, "native maximum model/tool turns")
-		maxContext          = flag.Int("max-context-bytes", 65536, "native maximum saved context bytes")
-		maxOutput           = flag.Int("max-output-tokens", 2048, "native maximum completion tokens")
-		tokenBudget         = flag.String("token-budget-policy", string(beesuh.TokenBudgetStrict), "native token budget policy: strict, advisory, or unlimited")
-		interactive         = flag.Bool("interactive", false, "read direct chat messages, one line at a time")
-		listen              = flag.String("listen", "", "HTTP listen address; direct chat requires -service-config, -backend native and -providers")
-		managedWorker       = flag.Bool("managed-worker", false, "serve managed inbox and native chat. POST /managed/activate with owner and epoch after handoff. Before non-genesis handoff, POST /managed/drain on old worker or verify termination, reconcile inflight effects, then send X-Beesuh-Handoff: drained-and-reconciled on /managed/submit")
-		managedPassive      = flag.Bool("managed-passive", false, "run the operator-managed Rhiza host with probes only; business is disabled")
-		managedInbox        = flag.Bool("managed-inbox", false, "run fenced inbox admission without job execution (default with Rhiza managed identity)")
-		managedTokenFile    = flag.String("managed-token-file", "", "private bearer token for managed operator routes and, without service configuration, worker chat")
-		serviceFile         = flag.String("service-config", "", "OAuth2/OIDC service configuration file")
-		writeTimeout        = flag.Duration("write-timeout", 0, "maximum HTTP response duration; 0 derives it from -timeout plus the handler write budget")
+		dataDir                  = flag.String("data-dir", ".beesuh", "Rhiza data directory")
+		rhizaEnv                 = flag.Bool("rhiza-env", false, "load Rhiza cluster and object-store settings from RHIZA_* environment variables")
+		storageInit              = flag.Bool("storage-init", false, "initialize and validate retained local Rhiza storage without starting services; main uses the same -data-dir")
+		backendID                = flag.String("backend-id", "local", "runtime backend identity")
+		session                  = flag.String("session", "", "required logical session key")
+		message                  = flag.String("message", "", "direct user message")
+		workspaceID              = flag.String("workspace", "", "workspace ID for a direct message")
+		requestID                = flag.String("request-id", "", "request ID for a direct message")
+		maxConcurrent            = flag.Int("max-concurrent", 4, "maximum concurrent sessions")
+		maxWaiting               = flag.Int("max-waiting", 32, "maximum queued requests")
+		retainedRuns             = flag.Int("retained-runs", 10000, "maximum retained runs per workspace")
+		totalRuns                = flag.Int("retained-runs-total", 100000, "maximum retained runs in the data directory")
+		retainedSessions         = flag.Int("retained-sessions", 1000, "maximum retained sessions per workspace")
+		totalSessions            = flag.Int("retained-sessions-total", 10000, "maximum retained sessions in the data directory")
+		retainedConnections      = flag.Int("retained-connections", 1000, "maximum retained connections per workspace")
+		totalConnections         = flag.Int("retained-connections-total", 10000, "maximum retained connections in the data directory")
+		timeout                  = flag.Duration("timeout", 5*time.Minute, "maximum request duration")
+		recoverOnly              = flag.Bool("recover", false, "abort and reconcile uncertain owned sessions")
+		providersFile            = flag.String("providers", "", "native provider registry file")
+		providerID               = flag.String("provider", "", "native provider ID from -providers")
+		modelName                = flag.String("model", os.Getenv("BEESUH_MODEL"), "native model ID")
+		modelURL                 = flag.String("model-url", os.Getenv("BEESUH_MODEL_URL"), "native OpenAI-compatible model URL")
+		system                   = flag.String("system", "", "native system prompt")
+		skillsDir                = flag.String("skills-dir", "", "native skills directory")
+		memory                   = flag.Bool("memory", false, "enable native durable memory")
+		browserImage             = flag.String("browser-image", "", "enable operator-only browser with a trusted Lightpanda image pinned by digest")
+		browserCDP               = flag.String("browser-cdp", "", "operator-only trusted Lightpanda WebSocket endpoint")
+		maxTurns                 = flag.Int("max-turns", 12, "native maximum model/tool turns")
+		maxContext               = flag.Int("max-context-bytes", 65536, "native maximum saved context bytes")
+		maxOutput                = flag.Int("max-output-tokens", 2048, "native maximum completion tokens")
+		tokenBudget              = flag.String("token-budget-policy", string(beesuh.TokenBudgetStrict), "native token budget policy: strict, advisory, or unlimited")
+		interactive              = flag.Bool("interactive", false, "read direct chat messages, one line at a time")
+		listen                   = flag.String("listen", "", "HTTP listen address; direct chat requires -service-config, -backend native and -providers")
+		managedWorker            = flag.Bool("managed-worker", false, "serve managed inbox and native chat. POST /managed/activate with owner and epoch after handoff. Before non-genesis handoff, POST /managed/drain on old worker or verify termination, reconcile inflight effects, then send X-Beesuh-Handoff: drained-and-reconciled on /managed/submit")
+		managedWorkerReadyActive = flag.Bool("managed-worker-ready-requires-active", false, "return 503 on /readyz while a -managed-worker replica is inactive so traffic Services route /v1/* only to the active owner (use a publishNotReadyAddresses headless Service for /managed/* control)")
+		managedPassive           = flag.Bool("managed-passive", false, "run the operator-managed Rhiza host with probes only; business is disabled")
+		managedInbox             = flag.Bool("managed-inbox", false, "run fenced inbox admission without job execution (default with Rhiza managed identity)")
+		managedTokenFile         = flag.String("managed-token-file", "", "private bearer token for managed operator routes and, without service configuration, worker chat")
+		serviceFile              = flag.String("service-config", "", "OAuth2/OIDC service configuration file")
+		chatroomFile             = flag.String("chatroom-config", "", "optional standalone chatroom.Bridge HTTP adapter configuration file")
+		writeTimeout             = flag.Duration("write-timeout", 0, "maximum HTTP response duration; 0 derives it from -timeout plus the handler write budget")
 	)
 	flag.StringVar(serviceFile, "service", "", "managed worker OAuth2/OIDC service configuration file")
 	flag.Parse()
@@ -84,6 +86,12 @@ func run() (err error) {
 	}
 	if *managedWorker && (explicitFlag("service") || explicitFlag("service-config")) && strings.TrimSpace(*serviceFile) == "" {
 		return errors.New("managed service requires a configuration file")
+	}
+	if explicitFlag("managed-worker-ready-requires-active") && !*managedWorker {
+		return errors.New("-managed-worker-ready-requires-active requires -managed-worker")
+	}
+	if strings.TrimSpace(*chatroomFile) != "" && strings.TrimSpace(*listen) == "" {
+		return errors.New("-chatroom-config requires -listen")
 	}
 	mode, modeSet := os.LookupEnv("RHIZA_APP_MODE")
 	injected := mode == "managed"
@@ -270,6 +278,13 @@ func run() (err error) {
 			return err
 		}
 	}
+	var chatroomCfg *chatroomAdapterConfig
+	if strings.TrimSpace(*chatroomFile) != "" {
+		chatroomCfg, err = loadChatroomAdapterConfig(*chatroomFile)
+		if err != nil {
+			return err
+		}
+	}
 	write := *writeTimeout
 	if write <= 0 {
 		write = *timeout + 2*httpapi.WriteBudget
@@ -278,7 +293,13 @@ func run() (err error) {
 		if *browserCDP != "" && !filepath.IsAbs(*dataDir) {
 			return errors.New("managed CDP requires an absolute persistent -data-dir")
 		}
-		return serveManaged(ctx, *listen, true, *managedTokenFile, &workerConfig{options, service, write})
+		return serveManaged(ctx, *listen, true, *managedTokenFile, &workerConfig{
+			options:             options,
+			service:             service,
+			chatroom:            chatroomCfg,
+			writeTimeout:        write,
+			readyRequiresActive: *managedWorkerReadyActive,
+		})
 	}
 	runtime, err := beesuh.Open(ctx, options)
 	if err != nil {
@@ -289,9 +310,20 @@ func run() (err error) {
 		if err := runtime.StartAgentWorker(ctx); err != nil {
 			return err
 		}
-		handler, err := httpapi.NewAuthenticated(runtime, service.authenticate)
+		apiHandler, err := httpapi.NewAuthenticated(runtime, service.authenticate)
 		if err != nil {
 			return err
+		}
+		var handler http.Handler = apiHandler
+		if chatroomCfg != nil {
+			chatHandler, err := chatroomCfg.handler(runtime, service)
+			if err != nil {
+				return err
+			}
+			mux := http.NewServeMux()
+			mux.Handle("/v1/chatroom/", chatHandler)
+			mux.Handle("/", apiHandler)
+			handler = mux
 		}
 		listener, err := net.Listen("tcp", *listen)
 		if err != nil {

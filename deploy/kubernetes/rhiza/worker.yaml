@@ -32,7 +32,7 @@ spec:
               - {name: http, containerPort: 8080, protocol: TCP}
               - {name: peer-quic, containerPort: 9000, protocol: UDP}
             readinessProbe:
-              httpGet: {path: /readyz, port: 8080}
+              httpGet: {path: /readyz/active, port: 8080}
               timeoutSeconds: 4
               periodSeconds: 5
             volumeMounts:
@@ -43,3 +43,30 @@ spec:
             secret: {secretName: inbox}
           - name: trust
             configMap: {name: s3-ca}
+---
+# Traffic Service: routes /v1/* strictly to the single active owner Pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: beesuh-active
+  namespace: beesuh-worker-example
+spec:
+  selector:
+    app.kubernetes.io/instance: beesuh
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Control Service: reaches all replicas (including standby Pods) for
+# /managed/owner, /managed/submit, /managed/activate, and /managed/drain.
+apiVersion: v1
+kind: Service
+metadata:
+  name: beesuh-control
+  namespace: beesuh-worker-example
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: beesuh
+  ports:
+    - {name: http, port: 8080, targetPort: http}

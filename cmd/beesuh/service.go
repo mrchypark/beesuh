@@ -18,19 +18,26 @@ import (
 
 	"github.com/mrchypark/beesuh"
 	"github.com/mrchypark/beesuh/auth"
+	"github.com/mrchypark/beesuh/toolgateway"
 )
+
+type serviceToolGatewayConfig struct {
+	Tools []toolgateway.ToolSpec `json:"tools"`
+}
 
 // Only trusted OAuth2/OIDC issuer settings belong in this file.
 type serviceConfig struct {
-	Issuer           string   `json:"issuer"`
-	IntrospectionURL string   `json:"introspection_url"`
-	UserInfoURL      string   `json:"userinfo_url"`
-	DelegatedAuthURL string   `json:"delegated_auth_url,omitempty"`
-	ClientID         string   `json:"client_id"`
-	ClientSecretFile string   `json:"client_secret_file"`
-	Audience         string   `json:"audience"`
-	RequiredScopes   []string `json:"required_scopes"`
-	client           *http.Client
+	Issuer                string                              `json:"issuer"`
+	IntrospectionURL      string                              `json:"introspection_url"`
+	UserInfoURL           string                              `json:"userinfo_url"`
+	DelegatedAuthURL      string                              `json:"delegated_auth_url,omitempty"`
+	CredentialResolverURL string                              `json:"credential_resolver_url,omitempty"`
+	ToolGateways          map[string]serviceToolGatewayConfig `json:"tool_gateways,omitempty"`
+	ClientID              string                              `json:"client_id"`
+	ClientSecretFile      string                              `json:"client_secret_file"`
+	Audience              string                              `json:"audience"`
+	RequiredScopes        []string                            `json:"required_scopes"`
+	client                *http.Client
 }
 
 func serviceUserID(issuer, subject string) string {
@@ -53,7 +60,7 @@ func loadService(filename string) (*serviceConfig, error) {
 	}
 	defer f.Close()
 	var s serviceConfig
-	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
+	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || (s.CredentialResolverURL != "" && !secureEndpoint(s.CredentialResolverURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
 		return nil, errors.New("invalid OAuth service configuration")
 	}
 	s.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: noServiceRedirect}
@@ -133,15 +140,9 @@ func (s *serviceConfig) oauth(ctx context.Context, endpoint string, form url.Val
 	req.Header.Set("Accept", "application/json")
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		f, e := os.Open(s.ClientSecretFile)
+		v, e := s.readClientSecret()
 		if e != nil {
-			return auth.ErrUnavailable
-		}
-		secret, e := io.ReadAll(io.LimitReader(f, (16<<10)+1))
-		_ = f.Close()
-		v := strings.TrimSpace(string(secret))
-		if e != nil || len(secret) > 16<<10 || v == "" || strings.ContainsAny(v, "\r\n\x00") {
-			return auth.ErrUnavailable
+			return e
 		}
 		// RFC 6749 section 2.3.1 encodes both components before HTTP Basic.
 		req.SetBasicAuth(url.QueryEscape(s.ClientID), url.QueryEscape(v))
@@ -347,10 +348,25 @@ func (s *serviceConfig) configure(o *beesuh.Options) error {
 			return errors.New("service mode forbids shared provider credentials and login stores")
 		}
 	}
+	if len(s.ToolGateways) > 0 {
+		if o.Native.ToolGateways == nil {
+			o.Native.ToolGateways = make(map[string]toolgateway.Config, len(s.ToolGateways))
+		}
+		for id, gw := range s.ToolGateways {
+			o.Native.ToolGateways[id] = toolgateway.Config{
+				Tools:        append([]toolgateway.ToolSpec(nil), gw.Tools...),
+				RequireScope: true,
+			}
+		}
+	}
 	o.RequireIdentity = true
 	o.Authorize = s.authorize
-	o.ResolveCredential = func(context.Context, beesuh.Connection) (beesuh.Credential, error) {
-		return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
+	if s.CredentialResolverURL != "" {
+		o.ResolveCredential = s.resolveCredential
+	} else {
+		o.ResolveCredential = func(context.Context, beesuh.Connection) (beesuh.Credential, error) {
+			return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
+		}
 	}
 	if s.DelegatedAuthURL != "" {
 		o.PrepareAsync = s.prepareAsync

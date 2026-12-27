@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mrchypark/beesuh"
@@ -16,7 +17,7 @@ import (
 
 func workerFlag(name string) bool {
 	switch name {
-	case "service", "service-config", "write-timeout":
+	case "service", "service-config", "write-timeout", "managed-worker-ready-requires-active", "chatroom-config":
 		return true
 	case "managed-worker", "model", "model-url", "providers", "provider", "system", "skills-dir", "memory", "browser-image", "browser-cdp", "data-dir", "max-turns", "max-context-bytes", "max-output-tokens", "token-budget-policy", "max-concurrent", "max-waiting", "timeout", "retained-runs", "retained-runs-total", "retained-sessions", "retained-sessions-total", "retained-connections", "retained-connections-total":
 		return true
@@ -25,9 +26,11 @@ func workerFlag(name string) bool {
 }
 
 type workerConfig struct {
-	options      beesuh.Options
-	service      *serviceConfig
-	writeTimeout time.Duration
+	options             beesuh.Options
+	service             *serviceConfig
+	chatroom            *chatroomAdapterConfig
+	writeTimeout        time.Duration
+	readyRequiresActive bool
 }
 
 type workerIdentity struct {
@@ -44,21 +47,24 @@ type workerSession struct {
 }
 
 type workerGate struct {
-	identity     bool
-	ctx          context.Context
-	pod          string
-	matches      func(context.Context, int64) bool
-	watchOwner   func() (<-chan uint64, func(), error)
-	open         func(context.Context, int64) (http.Handler, func() error, error)
-	mu           sync.Mutex
-	current      *workerSession
-	relinquished int64
-	closeErr     error
-	watchers     sync.WaitGroup
+	identity            bool
+	hasChatroom         bool
+	readyRequiresActive bool
+	ctx                 context.Context
+	pod                 string
+	matches             func(context.Context, int64) bool
+	watchOwner          func() (<-chan uint64, func(), error)
+	open                func(context.Context, int64) (http.Handler, func() error, error)
+	activeEpoch         atomic.Int64
+	mu                  sync.Mutex
+	current             *workerSession
+	relinquished        int64
+	closeErr            error
+	watchers            sync.WaitGroup
 }
 
 func newWorkerGate(ctx context.Context, host *managedsql.Host, inbox inboxAPI, pod string, token []byte, cfg workerConfig) *workerGate {
-	g := &workerGate{ctx: ctx, pod: pod, identity: cfg.service != nil}
+	g := &workerGate{ctx: ctx, pod: pod, identity: cfg.service != nil, hasChatroom: cfg.chatroom != nil, readyRequiresActive: cfg.readyRequiresActive}
 	g.watchOwner = func() (<-chan uint64, func(), error) {
 		return host.WatchTables("managed_owner")
 	}
@@ -89,6 +95,13 @@ func newWorkerGate(ctx context.Context, host *managedsql.Host, inbox inboxAPI, p
 			return nil, rt.Close, err
 		}
 		mux := http.NewServeMux()
+		if cfg.chatroom != nil {
+			chatHandler, chatErr := cfg.chatroom.handler(rt, cfg.service)
+			if chatErr != nil {
+				return nil, rt.Close, chatErr
+			}
+			mux.Handle("/v1/chatroom/", chatHandler)
+		}
 		mux.Handle("/v1/", api)
 		mux.HandleFunc("POST /managed/worker/recover", func(w http.ResponseWriter, r *http.Request) {
 			if rt.Recover(r.Context()) != nil {
@@ -152,7 +165,21 @@ func dispatchJob(inbox inboxAPI, enqueue func(context.Context, beesuh.Request) (
 	}
 }
 
-func (g *workerGate) active() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.current != nil }
+func (g *workerGate) active() bool { return g.activeEpoch.Load() > 0 }
+
+// readyActive reports whether this pod is currently the active worker AND
+// still matches managed_owner (linearizable). Lock-free so readiness probes
+// shed traffic immediately during drain without blocking on g.mu.
+func (g *workerGate) readyActive(ctx context.Context) bool {
+	epoch := g.activeEpoch.Load()
+	if epoch <= 0 {
+		return false
+	}
+	if g.matches != nil && !g.matches(ctx, epoch) {
+		return false
+	}
+	return g.activeEpoch.Load() == epoch
+}
 
 func (g *workerGate) control(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
@@ -198,6 +225,7 @@ func (g *workerGate) control(w http.ResponseWriter, r *http.Request) {
 		}
 		s := &workerSession{ctx: ctx, cancel: cancel, epoch: id.Epoch, handler: handler, close: closeFn}
 		g.current = s
+		g.activeEpoch.Store(id.Epoch)
 		g.watchers.Add(1)
 		go g.watch(s)
 	}
@@ -211,6 +239,8 @@ func (g *workerGate) stopLocked() {
 	if s == nil {
 		return
 	}
+	// Shed active readiness probes immediately before waiting for in-flight requests.
+	g.activeEpoch.Store(0)
 	g.current = nil
 	s.cancel()
 	s.requests.Wait()

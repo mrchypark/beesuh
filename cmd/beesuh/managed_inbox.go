@@ -135,11 +135,47 @@ func managedHandler(probes http.Handler, inbox inboxAPI, podUID string, token []
 		mux.HandleFunc("/managed/activate", auth(worker.control))
 		mux.HandleFunc("/managed/drain", auth(worker.control))
 		mux.HandleFunc("/managed/worker/recover", auth(worker.business))
+		// Dedicated active-worker readiness probe: returns 503 on standby
+		// replicas (or immediately on drain / ownership loss) and delegates
+		// to Rhiza /readyz only when this pod is the verified active owner.
+		mux.HandleFunc("/readyz/active", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if !worker.readyActive(r.Context()) {
+				http.Error(w, "worker inactive", http.StatusServiceUnavailable)
+				return
+			}
+			clone := r.Clone(r.Context())
+			u := *r.URL
+			u.Path = "/readyz"
+			clone.URL = &u
+			probes.ServeHTTP(w, clone)
+		})
+		if worker.readyRequiresActive {
+			mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				if !worker.readyActive(r.Context()) {
+					http.Error(w, "worker inactive", http.StatusServiceUnavailable)
+					return
+				}
+				probes.ServeHTTP(w, r)
+			})
+		}
 		if worker.identity {
 			// Only the authenticated service may construct a user principal.
 			mux.HandleFunc("/v1/", worker.business)
 		} else {
 			mux.HandleFunc("/managed/dispatch", auth(worker.business))
+			if worker.hasChatroom {
+				// Chatroom adapter enforces its own inbound_token_file Bearer auth
+				// so chatroom callers never need the operator-wide managed token.
+				mux.HandleFunc("/v1/chatroom/", worker.business)
+			}
 			mux.HandleFunc("/v1/", auth(worker.business))
 		}
 	}

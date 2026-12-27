@@ -1,0 +1,226 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/mrchypark/beesuh"
+	"github.com/mrchypark/beesuh/auth"
+	"github.com/mrchypark/beesuh/toolgateway"
+)
+
+func (s *serviceConfig) readClientSecret() (string, error) {
+	f, err := os.Open(s.ClientSecretFile)
+	if err != nil {
+		return "", auth.ErrUnavailable
+	}
+	defer f.Close()
+	secret, err := io.ReadAll(io.LimitReader(f, (16<<10)+1))
+	v := strings.TrimSpace(string(secret))
+	if err != nil || len(secret) > 16<<10 || v == "" || strings.ContainsAny(v, "\r\n\x00") {
+		return "", auth.ErrUnavailable
+	}
+	return v, nil
+}
+
+// resolveCredential calls the configured CredentialResolverURL to resolve a
+// scoped provider HTTP client or scoped toolgateway.Executor for conn.
+func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Connection) (beesuh.Credential, error) {
+	if s.CredentialResolverURL == "" {
+		return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
+	}
+	secret, err := s.readClientSecret()
+	if err != nil {
+		return beesuh.Credential{}, err
+	}
+	reqBody, err := json.Marshal(struct {
+		ConnectionID   string `json:"connection_id"`
+		OrganizationID string `json:"organization_id,omitempty"`
+		UserID         string `json:"user_id"`
+		WorkspaceID    string `json:"workspace_id"`
+		Kind           string `json:"kind"`
+		TargetID       string `json:"target_id"`
+		CredentialRef  string `json:"credential_ref"`
+		Generation     int64  `json:"generation"`
+	}{
+		ConnectionID:   conn.ID,
+		OrganizationID: conn.OrganizationID,
+		UserID:         conn.UserID,
+		WorkspaceID:    conn.WorkspaceID,
+		Kind:           conn.Kind,
+		TargetID:       conn.TargetID,
+		CredentialRef:  conn.CredentialRef,
+		Generation:     conn.Generation,
+	})
+	if err != nil {
+		return beesuh.Credential{}, auth.ErrUnavailable
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.CredentialResolverURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return beesuh.Credential{}, auth.ErrUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.SetBasicAuth(url.QueryEscape(s.ClientID), url.QueryEscape(secret))
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return beesuh.Credential{}, ctx.Err()
+		}
+		return beesuh.Credential{}, auth.ErrUnavailable
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+	if err != nil || len(body) > 64<<10 {
+		return beesuh.Credential{}, auth.ErrUnavailable
+	}
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return beesuh.Credential{}, auth.ErrRateLimited
+		}
+		var failure struct {
+			Code string `json:"error"`
+		}
+		if json.Unmarshal(body, &failure) == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			switch failure.Code {
+			case "invalid_credentials", "invalid_token", "invalid_grant":
+				return beesuh.Credential{}, auth.ErrInvalidCredentials
+			case "access_denied", "forbidden", "insufficient_scope":
+				return beesuh.Credential{}, auth.ErrForbidden
+			}
+		}
+		if resp.StatusCode == http.StatusForbidden {
+			return beesuh.Credential{}, auth.ErrForbidden
+		}
+		// Bare 401 (e.g. rotated BasicAuth client secret) stays ErrUnavailable
+		// so healthy user connections are not flipped to needs_login.
+		return beesuh.Credential{}, auth.ErrUnavailable
+	}
+	var resolved struct {
+		BearerToken  string `json:"bearer_token,omitempty"`
+		AccountID    string `json:"account_id,omitempty"`
+		ToolEndpoint string `json:"tool_endpoint,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if dec.Decode(&resolved) != nil || dec.Decode(new(any)) != io.EOF {
+		return beesuh.Credential{}, auth.ErrUnavailable
+	}
+	switch conn.Kind {
+	case "provider":
+		if !validBearer(resolved.BearerToken) {
+			return beesuh.Credential{}, auth.ErrInvalidCredentials
+		}
+		return beesuh.Credential{
+			HTTPClient: newBearerHTTPClient(resolved.BearerToken),
+			AccountID:  resolved.AccountID,
+		}, nil
+	case "tool_gateway":
+		if !secureEndpoint(resolved.ToolEndpoint) {
+			return beesuh.Credential{}, auth.ErrUnavailable
+		}
+		if resolved.BearerToken != "" && !validBearer(resolved.BearerToken) {
+			return beesuh.Credential{}, auth.ErrInvalidCredentials
+		}
+		return beesuh.Credential{
+			ToolExecutor: newWebhookToolExecutor(conn, resolved.ToolEndpoint, resolved.BearerToken),
+			AccountID:    resolved.AccountID,
+		}, nil
+	default:
+		return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
+	}
+}
+
+type bearerRoundTripper struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (b *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+b.token)
+	return b.base.RoundTrip(clone)
+}
+
+func newBearerHTTPClient(token string) *http.Client {
+	return &http.Client{
+		Timeout:       2 * time.Minute,
+		Transport:     &bearerRoundTripper{base: http.DefaultTransport, token: token},
+		CheckRedirect: noServiceRedirect,
+	}
+}
+
+func newWebhookToolExecutor(conn beesuh.Connection, endpoint, bearerToken string) toolgateway.Executor {
+	client := &http.Client{
+		Timeout:       60 * time.Second,
+		CheckRedirect: noServiceRedirect,
+	}
+	return toolgateway.ExecutorFunc(func(ctx context.Context, call toolgateway.Call) (json.RawMessage, error) {
+		scope, ok := toolgateway.ExecutionScopeFromContext(ctx)
+		if !ok {
+			return nil, errors.Join(beesuh.ErrForbidden, errors.New("beesuh: missing execution scope for tool gateway"))
+		}
+		if scope.OrganizationID != conn.OrganizationID || scope.UserID != conn.UserID || scope.WorkspaceID != conn.WorkspaceID || scope.ConnectionID != conn.ID {
+			return nil, errors.Join(beesuh.ErrForbidden, errors.New("beesuh: execution scope does not match resolved connection"))
+		}
+		payload, err := json.Marshal(struct {
+			Scope toolgateway.ExecutionScope `json:"scope"`
+			Call  toolgateway.Call           `json:"call"`
+		}{Scope: scope, Call: call})
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, auth.ErrUnavailable
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if bearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+bearerToken)
+		}
+		if call.IdempotencyKey != "" {
+			req.Header.Set("Idempotency-Key", call.IdempotencyKey)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, auth.ErrUnavailable
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+		if err != nil || len(out) > 64<<10 {
+			return nil, auth.ErrUnavailable
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			switch resp.StatusCode {
+			case http.StatusUnauthorized:
+				return nil, auth.ErrInvalidCredentials
+			case http.StatusForbidden:
+				return nil, auth.ErrForbidden
+			case http.StatusTooManyRequests:
+				return nil, auth.ErrRateLimited
+			default:
+				return nil, auth.ErrUnavailable
+			}
+		}
+		trimmed := bytes.TrimSpace(out)
+		if len(trimmed) == 0 {
+			return json.RawMessage(`{}`), nil
+		}
+		if !json.Valid(trimmed) {
+			return nil, auth.ErrUnavailable
+		}
+		return json.RawMessage(trimmed), nil
+	})
+}

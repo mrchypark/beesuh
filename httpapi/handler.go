@@ -43,7 +43,9 @@ type chatRequest struct {
 	SessionKey       string               `json:"session_key"`
 	RequestID        string               `json:"request_id"`
 	Provider         string               `json:"provider,omitempty"`
+	ModelTier        string               `json:"model_tier,omitempty"`
 	AgentID          string               `json:"agent_id,omitempty"`
+	TargetKey        string               `json:"target_key,omitempty"`
 	ConnectionID     string               `json:"connection_id,omitempty"`
 	ToolConnectionID string               `json:"tool_connection_id,omitempty"`
 	Message          string               `json:"message"`
@@ -93,6 +95,15 @@ func newHandler(h handler) http.Handler {
 	mux.HandleFunc("DELETE /v1/connections/{connection_id}", h.revokeConnection)
 	mux.HandleFunc("GET /v1/approvals", h.listApprovals)
 	mux.HandleFunc("POST /v1/approvals/{call_id}/decide", h.decideApproval)
+	mux.HandleFunc("GET /v1/profiles", h.listProfiles)
+	mux.HandleFunc("GET /v1/profiles/{agent_id}/timers", h.getProfileTimerPolicy)
+	mux.HandleFunc("PUT /v1/profiles/{agent_id}/timers", h.syncProfileTimerPolicy)
+	mux.HandleFunc("POST /v1/events", h.ingestEvent)
+	mux.HandleFunc("POST /v1/timers", h.scheduleTimer)
+	mux.HandleFunc("GET /v1/timers", h.listTimers)
+	mux.HandleFunc("DELETE /v1/timers/{timer_id}", h.cancelTimer)
+	mux.HandleFunc("PUT /v1/checkpoints", h.setCheckpoint)
+	mux.HandleFunc("GET /v1/checkpoints", h.getCheckpoint)
 	return responseWriteDeadline(h.authenticated(mux), responseWriteTimeout)
 }
 
@@ -120,7 +131,9 @@ func (h handler) chat(w http.ResponseWriter, r *http.Request) {
 		SessionKey:       in.SessionKey,
 		RequestID:        in.RequestID,
 		Provider:         in.Provider,
+		ModelTier:        in.ModelTier,
 		AgentID:          in.AgentID,
+		TargetKey:        in.TargetKey,
 		ConnectionID:     in.ConnectionID,
 		ToolConnectionID: in.ToolConnectionID,
 		Prompt:           beesuh.Prompt{System: system, Text: in.Message},

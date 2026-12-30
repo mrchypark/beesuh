@@ -23,7 +23,11 @@ type agentTaskPayload struct {
 	SessionKey       string          `json:"session_key"`
 	RequestID        string          `json:"request_id"`
 	Provider         string          `json:"provider,omitempty"`
+	ModelTier        string          `json:"model_tier,omitempty"`
 	AgentID          string          `json:"agent_id,omitempty"`
+	TargetKey        string          `json:"target_key,omitempty"`
+	ChainDepth       int             `json:"chain_depth,omitempty"`
+	MaxChainDepth    int             `json:"max_chain_depth,omitempty"`
 	ConnectionID     string          `json:"connection_id,omitempty"`
 	ToolConnectionID string          `json:"tool_connection_id,omitempty"`
 	Prompt           agentTaskPrompt `json:"prompt"`
@@ -205,7 +209,9 @@ func (r *Runtime) previousAgentTask(ctx context.Context, req Request, hash strin
 func encodeAgentTask(principal Principal, req Request) (string, string, error) {
 	p := agentTaskPayload{
 		WorkspaceID: req.WorkspaceID, SessionKey: req.SessionKey, RequestID: req.RequestID,
-		Provider: req.Provider, AgentID: req.AgentID, ConnectionID: req.ConnectionID, ToolConnectionID: req.ToolConnectionID,
+		Provider: req.Provider, ModelTier: req.ModelTier, AgentID: req.AgentID,
+		TargetKey: req.TargetKey, ChainDepth: req.ChainDepth, MaxChainDepth: req.MaxChainDepth,
+		ConnectionID: req.ConnectionID, ToolConnectionID: req.ToolConnectionID,
 		Prompt:  agentTaskPrompt{System: req.Prompt.System, Text: req.Prompt.Text, Schema: req.Prompt.Schema},
 		Timeout: req.Timeout,
 	}
@@ -230,7 +236,9 @@ func decodeAgentTask(raw string) (Request, error) {
 	}
 	req := Request{
 		WorkspaceID: p.WorkspaceID, SessionKey: p.SessionKey, RequestID: p.RequestID,
-		Provider: p.Provider, AgentID: p.AgentID, ConnectionID: p.ConnectionID, ToolConnectionID: p.ToolConnectionID,
+		Provider: p.Provider, ModelTier: p.ModelTier, AgentID: p.AgentID,
+		TargetKey: p.TargetKey, ChainDepth: p.ChainDepth, MaxChainDepth: p.MaxChainDepth,
+		ConnectionID: p.ConnectionID, ToolConnectionID: p.ToolConnectionID,
 		Prompt: Prompt{System: p.Prompt.System, Text: p.Prompt.Text, Schema: p.Prompt.Schema}, Timeout: p.Timeout,
 	}
 	return req, nil
@@ -318,7 +326,17 @@ func (r *Runtime) StartAgentWorker(ctx context.Context) error {
 			done := make(chan struct{})
 			r.workerCtx, r.workerCancel, r.workerDone = workerCtx, cancel, done
 			go func() {
-				r.agentLoop(workerCtx)
+				var loops sync.WaitGroup
+				loops.Add(2)
+				go func() {
+					defer loops.Done()
+					r.agentLoop(workerCtx)
+				}()
+				go func() {
+					defer loops.Done()
+					r.timerLoop(workerCtx)
+				}()
+				loops.Wait()
 				r.workerMu.Lock()
 				if !r.workerClosing && r.workerDone == done {
 					r.workerCtx, r.workerCancel, r.workerDone = nil, nil, nil
@@ -401,6 +419,7 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 	defer wg.Wait()
 	var inFlightMu sync.Mutex
 	inFlightSessions := map[string]bool{}
+	inFlightTargets := map[string]bool{}
 	inFlightByWorkspace := map[string]int{}
 	inFlightCount := 0
 	for {
@@ -415,6 +434,10 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 			for k := range inFlightSessions {
 				busy[k] = true
 			}
+			busyTargets := make(map[string]bool, len(inFlightTargets))
+			for k := range inFlightTargets {
+				busyTargets[k] = true
+			}
 			var busyWorkspaces map[string]bool
 			if maxPerWorkspace > 0 {
 				busyWorkspaces = make(map[string]bool, len(inFlightByWorkspace))
@@ -427,7 +450,7 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 			idle := inFlightCount == 0
 			inFlightMu.Unlock()
 
-			task, sessionKey, found, err := r.claimAgentTaskWithLimits(ctx, busy, busyWorkspaces, idle)
+			task, sessionKey, targetKey, found, err := r.claimAgentTaskWithLimits(ctx, busy, busyTargets, busyWorkspaces, idle)
 			if err != nil {
 				<-sem
 				if ctx.Err() == nil {
@@ -441,15 +464,21 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 			}
 			inFlightMu.Lock()
 			inFlightSessions[sessionKey] = true
+			if targetKey != "" {
+				inFlightTargets[targetKey] = true
+			}
 			inFlightByWorkspace[task.workspace]++
 			inFlightCount++
 			inFlightMu.Unlock()
 			wg.Add(1)
-			go func(t agentTask, sk string) {
+			go func(t agentTask, sk, tk string) {
 				defer wg.Done()
 				defer func() {
 					inFlightMu.Lock()
 					delete(inFlightSessions, sk)
+					if tk != "" {
+						delete(inFlightTargets, tk)
+					}
 					if n := inFlightByWorkspace[t.workspace] - 1; n <= 0 {
 						delete(inFlightByWorkspace, t.workspace)
 					} else {
@@ -461,7 +490,7 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 					r.wakeAgentWorker()
 				}()
 				r.processAgentTask(ctx, t)
-			}(task, sessionKey)
+			}(task, sessionKey, targetKey)
 		}
 	waitWake:
 		select {
@@ -478,19 +507,20 @@ func (r *Runtime) agentLoop(ctx context.Context) {
 }
 
 func (r *Runtime) claimAgentTaskFor(ctx context.Context, busySessions map[string]bool, noLocalInFlight bool) (agentTask, string, bool, error) {
-	return r.claimAgentTaskWithLimits(ctx, busySessions, nil, noLocalInFlight)
+	t, sk, _, found, err := r.claimAgentTaskWithLimits(ctx, busySessions, nil, nil, noLocalInFlight)
+	return t, sk, found, err
 }
 
-func (r *Runtime) claimAgentTaskWithLimits(ctx context.Context, busySessions, busyWorkspaces map[string]bool, noLocalInFlight bool) (agentTask, string, bool, error) {
+func (r *Runtime) claimAgentTaskWithLimits(ctx context.Context, busySessions, busyTargets, busyWorkspaces map[string]bool, noLocalInFlight bool) (agentTask, string, string, bool, error) {
 	if err := r.CheckManagedOwner(ctx); err != nil {
-		return agentTask{}, "", false, err
+		return agentTask{}, "", "", false, err
 	}
 	// The poll is only a hint. A concurrent enqueue wakes the worker; the
 	// fenced conditional update below remains the authority to dispatch.
 	if r.isManaged() {
 		rows, err := r.query(ctx, `SELECT 1 FROM agent_tasks WHERE state IN ('queued','running') LIMIT 1`)
 		if err != nil || len(rows) == 0 {
-			return agentTask{}, "", false, err
+			return agentTask{}, "", "", false, err
 		}
 	}
 	r.cancelMu.Lock()
@@ -502,45 +532,49 @@ func (r *Runtime) claimAgentTaskWithLimits(ctx context.Context, busySessions, bu
 		cleanupStmts = append(cleanupStmts, r.interruptedAgentTask())
 	}
 	if err := r.mutate(ctx, cleanupStmts); err != nil {
-		return agentTask{}, "", false, err
+		return agentTask{}, "", "", false, err
 	}
 	rows, err := r.query(ctx, `SELECT workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at FROM agent_tasks WHERE state='queued' ORDER BY enqueued_at,workspace,request_id LIMIT 128`)
 	if err != nil || len(rows) == 0 {
-		return agentTask{}, "", false, err
+		return agentTask{}, "", "", false, err
 	}
 	for _, row := range rows {
 		task, err := taskFromRow(row)
 		if err != nil {
-			return agentTask{}, "", false, err
+			return agentTask{}, "", "", false, err
 		}
 		if busyWorkspaces[task.workspace] {
 			continue
 		}
 		sk := task.workspace + "\x00" + task.requestID
+		tk := ""
 		if decoded, decErr := decodeAgentTask(task.request); decErr == nil {
 			sk = task.workspace + "\x00" + decoded.SessionKey
+			if decoded.TargetKey != "" {
+				tk = task.workspace + "\x00" + decoded.AgentID + "\x00" + decoded.TargetKey
+			}
 		}
-		if busySessions[sk] {
+		if busySessions[sk] || (tk != "" && busyTargets[tk]) {
 			continue
 		}
 		requested, err := r.cancellationRequested(ctx, task.workspace, task.requestID)
 		if err != nil {
-			return agentTask{}, "", false, err
+			return agentTask{}, "", "", false, err
 		}
 		if requested {
 			if err := r.deleteAgentTask(ctx, task.workspace, task.requestID); err != nil {
-				return agentTask{}, "", false, err
+				return agentTask{}, "", "", false, err
 			}
 			continue
 		}
 		err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: `UPDATE agent_tasks SET state='running' WHERE workspace=? AND request_id=? AND state='queued'`, Args: []any{task.workspace, task.requestID}, ExpectedRowsAffected: one()}})
 		if err != nil {
-			return agentTask{}, "", false, err
+			return agentTask{}, "", "", false, err
 		}
 		task.state = "running"
-		return task, sk, true, nil
+		return task, sk, tk, true, nil
 	}
-	return agentTask{}, "", false, nil
+	return agentTask{}, "", "", false, nil
 }
 
 func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
@@ -585,8 +619,9 @@ func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
 	if err := r.CheckManagedOwner(workerCtx); err != nil {
 		return
 	}
-	_, runErr := r.Run(workerCtx, req)
+	res, runErr := r.Run(workerCtx, req)
 	r.finishAgentTask(ctx, task, runErr)
+	r.emitOutcome(ctx, req, res, runErr)
 }
 
 func (r *Runtime) finishAgentTask(ctx context.Context, task agentTask, runErr error) {

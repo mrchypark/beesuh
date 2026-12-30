@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrchypark/beesuh/auth"
 	"github.com/mrchypark/beesuh/model"
 	"github.com/mrchypark/beesuh/toolgateway"
 	"github.com/mrchypark/rhiza"
@@ -196,6 +197,23 @@ func (n *nativeEngine) configureTools() error {
 			return err
 		}
 	}
+	if n.opts.Timers {
+		if err := add("timers_create_followup", "Schedule a durable follow-up timer for this agent. Enforces max chain depth and optional auto-cancellation when a matching event key arrives.", map[string]any{
+			"delay_seconds":       map[string]any{"type": "integer", "minimum": 1, "maximum": 604800},
+			"prompt":              str(4096),
+			"timer_id":            str(128),
+			"target_key":          str(256),
+			"cancel_on_event_key": str(256),
+		}, "delay_seconds", "prompt"); err != nil {
+			return err
+		}
+		if err := add("timers_cancel", "Cancel a pending follow-up timer owned by this agent by timer_id.", map[string]any{"timer_id": str(128)}, "timer_id"); err != nil {
+			return err
+		}
+		if err := add("timers_list", "List pending timers in this workspace, optionally filtered by target_key.", map[string]any{"target_key": map[string]any{"type": "string", "maxLength": 256}}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -240,13 +258,18 @@ func (r *Runtime) nativeTool(ctx context.Context, req Request, call model.ToolCa
 	}
 	isGatewayTool := r.native.gatewayTools[call.Function.Name]
 	var args struct {
-		URL      string `json:"url"`
-		Selector string `json:"selector"`
-		Value    string `json:"value"`
-		Name     string `json:"name"`
-		Query    string `json:"query"`
-		Content  string `json:"content"`
-		Scope    string `json:"scope"`
+		URL              string `json:"url"`
+		Selector         string `json:"selector"`
+		Value            string `json:"value"`
+		Name             string `json:"name"`
+		Query            string `json:"query"`
+		Content          string `json:"content"`
+		Scope            string `json:"scope"`
+		DelaySeconds     int64  `json:"delay_seconds"`
+		Prompt           string `json:"prompt"`
+		TimerID          string `json:"timer_id"`
+		TargetKey        string `json:"target_key"`
+		CancelOnEventKey string `json:"cancel_on_event_key"`
 	}
 	if call.Function.Name == "browser_read" && (r.opts.RequireIdentity || r.native.opts.BrowserImage == "") {
 		return nil, ErrForbidden
@@ -433,6 +456,101 @@ ON CONFLICT(workspace,session_key,name) DO UPDATE SET content=excluded.content,s
 			return nil, errors.Join(ErrUncertain, err)
 		}
 		out = json.RawMessage(`{"forgotten":true}`)
+	case "timers_create_followup":
+		rawID := strings.TrimSpace(args.TimerID)
+		var timerID string
+		if rawID == "" {
+			timerID = "fu_" + digest([]string{req.WorkspaceID, req.RequestID, call.ID})[:24]
+		} else if strings.HasPrefix(rawID, "fu_") {
+			timerID = rawID
+		} else {
+			timerID = "fu_" + rawID
+		}
+		// Never allow model-created follow-ups to escape an operator-bound target_key.
+		targetKey := req.TargetKey
+		if targetKey == "" {
+			targetKey = strings.TrimSpace(args.TargetKey)
+		}
+		var principal Principal
+		if r.opts.RequireIdentity {
+			var ok bool
+			principal, ok = PrincipalFromContext(ctx)
+			if !ok {
+				return nil, ErrUnauthenticated
+			}
+			if r.opts.PrepareAsync == nil {
+				return nil, auth.ErrUnavailable
+			}
+		}
+		workspaceInput := req.WorkspaceID
+		if r.opts.RequireIdentity {
+			workspaceInput = principal.WorkspaceID
+		}
+		maxDepth := req.MaxChainDepth
+		maxActiveFollowUps := 0
+		if req.AgentID != "" {
+			if policy, found, perr := r.loadProfileTimerPolicy(ctx, req.WorkspaceID, workspaceInput, req.AgentID); perr != nil {
+				return nil, perr
+			} else if found {
+				if !policy.FollowUpPolicy.Enabled {
+					return nil, errors.Join(ErrForbidden, errors.New("beesuh: follow-up timers are disabled for this profile"))
+				}
+				if policy.FollowUpPolicy.MaxTTLSeconds > 0 && args.DelaySeconds > policy.FollowUpPolicy.MaxTTLSeconds {
+					return nil, errors.Join(ErrForbidden, errors.New("beesuh: follow-up delay exceeds profile max_ttl_seconds"))
+				}
+				if policy.FollowUpPolicy.MaxChainDepth > 0 && (maxDepth == 0 || policy.FollowUpPolicy.MaxChainDepth < maxDepth) {
+					maxDepth = policy.FollowUpPolicy.MaxChainDepth
+				}
+				maxActiveFollowUps = policy.FollowUpPolicy.MaxActivePerWorkspace
+			}
+		}
+		timer, terr := r.scheduleTimerLocked(ctx, principal, TimerSpec{
+			WorkspaceID:      workspaceInput,
+			TimerID:          timerID,
+			AgentID:          req.AgentID,
+			SessionKey:       req.SessionKey,
+			TargetKey:        targetKey,
+			Kind:             TimerKindFollowUp,
+			FireAt:           time.Now().UTC().Add(time.Duration(args.DelaySeconds) * time.Second),
+			CancelOnEventKey: strings.TrimSpace(args.CancelOnEventKey),
+			ChainDepth:       req.ChainDepth + 1,
+			MaxChainDepth:    maxDepth,
+			Provider:         req.Provider,
+			ModelTier:        req.ModelTier,
+			ConnectionID:     req.ConnectionID,
+			ToolConnectionID: req.ToolConnectionID,
+			Prompt:           Prompt{Text: args.Prompt},
+		}, maxActiveFollowUps)
+		if terr != nil {
+			if errors.Is(terr, ErrInvalidInput) || errors.Is(terr, ErrForbidden) || errors.Is(terr, ErrConflict) || errors.Is(terr, ErrCapacity) || errors.Is(terr, ErrUnauthenticated) || errors.Is(terr, auth.ErrUnavailable) {
+				return nil, terr
+			}
+			return nil, errors.Join(ErrUncertain, terr)
+		}
+		out = encodeToolResultJSON(timer)
+	case "timers_cancel":
+		now := time.Now().UTC().Unix()
+		// Models may only cancel follow_up timers owned by their exact agent_id
+		// (never operator-scheduled timers or another agent's timers).
+		if err := r.mutate(ctx, []rhiza.SQLStatement{{
+			SQL:  `UPDATE agent_timers SET state='cancelled', updated_at=? WHERE workspace=? AND timer_id=? AND kind='follow_up' AND agent_id=? AND state='pending'`,
+			Args: []any{now, req.WorkspaceID, args.TimerID, req.AgentID},
+		}}); err != nil {
+			return nil, errors.Join(ErrUncertain, err)
+		}
+		out = json.RawMessage(`{"cancelled":true}`)
+	case "timers_list":
+		publicWS := req.WorkspaceID
+		if r.opts.RequireIdentity {
+			if p, ok := PrincipalFromContext(ctx); ok {
+				publicWS = p.WorkspaceID
+			}
+		}
+		timers, lerr := r.listTimersLocked(ctx, req.WorkspaceID, publicWS, req.AgentID, strings.TrimSpace(args.TargetKey))
+		if lerr != nil {
+			return nil, lerr
+		}
+		out = encodeToolResultJSON(timers)
 	default:
 		if isGatewayQuery {
 			out, err = activeGateway.Execute(ctx, gatewayCall)

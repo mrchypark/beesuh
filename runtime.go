@@ -71,13 +71,21 @@ type Options struct {
 	// TokenQuota optionally bounds per-workspace daily and monthly token usage.
 	// Zero fields mean unlimited.
 	TokenQuota TokenQuotaLimits
+	// OnOutcome optionally receives terminal or awaiting_approval outcomes from
+	// background async tasks so host control planes can bridge notifications,
+	// approval queues, or chat replies without polling.
+	OnOutcome func(context.Context, Outcome)
 }
 
 type Request struct {
 	ConnectionID                       string `json:",omitempty"`
 	ToolConnectionID                   string `json:",omitempty"`
 	Provider                           string `json:",omitempty"`
+	ModelTier                          string `json:",omitempty"`
 	AgentID                            string `json:",omitempty"`
+	TargetKey                          string `json:",omitempty"`
+	ChainDepth                         int    `json:",omitempty"`
+	MaxChainDepth                      int    `json:",omitempty"`
 	WorkspaceID, SessionKey, RequestID string
 	Prompt                             Prompt
 	Timeout                            time.Duration
@@ -137,6 +145,7 @@ type Runtime struct {
 	workerCancel  context.CancelFunc
 	workerDone    chan struct{}
 	agentWake     chan struct{}
+	timerWake     chan struct{}
 }
 
 // runtimeDB keeps production on Rhiza while allowing deterministic storage
@@ -238,6 +247,7 @@ func openRuntime(ctx context.Context, opts Options, db runtimeDB) (*Runtime, err
 		locks:     make(map[string]*sessionLock),
 		capacity:  opts.Capacity,
 		agentWake: make(chan struct{}, 1),
+		timerWake: make(chan struct{}, 1),
 	}
 	err = r.CheckManagedOwner(ctx)
 	if err == nil {
@@ -325,8 +335,22 @@ func longRunningKernelMigration(version int64) rhiza.Migration {
 	}
 }
 
+func alwaysOnRuntimeMigration(version int64) rhiza.Migration {
+	return rhiza.Migration{
+		Version: version,
+		Name:    "always-on-timers-and-checkpoints",
+		Statements: []rhiza.SQLStatement{
+			{SQL: `CREATE TABLE agent_timers (workspace TEXT NOT NULL, timer_id TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT '', session_key TEXT NOT NULL, target_key TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL CHECK(kind IN ('schedule','follow_up')), fire_at INTEGER NOT NULL, cron_expr TEXT NOT NULL DEFAULT '', timezone TEXT NOT NULL DEFAULT '', cancel_on_event_key TEXT NOT NULL DEFAULT '', chain_depth INTEGER NOT NULL DEFAULT 0 CHECK(chain_depth >= 0), max_chain_depth INTEGER NOT NULL DEFAULT 3 CHECK(max_chain_depth >= 0), principal TEXT NOT NULL DEFAULT '{}', request TEXT NOT NULL CHECK(length(request) <= 65536), state TEXT NOT NULL CHECK(state IN ('pending','fired','cancelled')), fired_request_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(workspace,timer_id))`},
+			{SQL: `CREATE INDEX agent_timers_due ON agent_timers(state,fire_at,workspace,timer_id)`},
+			{SQL: `CREATE INDEX agent_timers_cancel_event ON agent_timers(workspace,state,cancel_on_event_key)`},
+			{SQL: `CREATE TABLE agent_timer_policies (workspace TEXT NOT NULL, agent_id TEXT NOT NULL, policy_json TEXT NOT NULL CHECK(length(policy_json) <= 32768), updated_at INTEGER NOT NULL, PRIMARY KEY(workspace,agent_id))`},
+			{SQL: `CREATE TABLE agent_checkpoints (workspace TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT '', target_key TEXT NOT NULL, checkpoint_json TEXT NOT NULL CHECK(length(checkpoint_json) <= 32768), last_request_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(workspace,agent_id,target_key))`},
+		},
+	}
+}
+
 func storageMigrations() []rhiza.Migration {
-	return []rhiza.Migration{coreSchemaMigration(), longRunningKernelMigration(2)}
+	return []rhiza.Migration{coreSchemaMigration(), longRunningKernelMigration(2), alwaysOnRuntimeMigration(3)}
 }
 
 func waitStorageReady(ctx context.Context, db *rhiza.DB) error {
@@ -407,6 +431,13 @@ func (r *Runtime) Run(ctx context.Context, req Request) (result Result, resultEr
 		return Result{}, err
 	}
 	defer unlockRequest()
+	if req.TargetKey != "" {
+		unlockTarget, err := r.lockSession(ctx, "target\x00"+req.WorkspaceID+"\x00"+req.AgentID+"\x00"+req.TargetKey)
+		if err != nil {
+			return Result{}, err
+		}
+		defer unlockTarget()
+	}
 	unlock, err := r.lockSession(ctx, req.WorkspaceID+"\x00"+req.SessionKey)
 	if err != nil {
 		return Result{}, err
@@ -498,7 +529,7 @@ func (r *Runtime) prepareRun(ctx context.Context, req Request) (Request, *jsonsc
 		return Request{}, nil, "", err
 	}
 	if r.native.named && req.Provider == "" {
-		req.Provider = r.native.opts.DefaultProvider
+		req.Provider = r.native.selectedProviderFor(req)
 	}
 	if req.AgentID != "" {
 		if _, err := r.native.profileDigestFor(req.AgentID); err != nil {
@@ -710,6 +741,15 @@ func validateRequest(req Request) error {
 	}
 	if req.Timeout < 0 || strings.TrimSpace(req.Prompt.Text) == "" {
 		return errors.New("beesuh: prompt text required; negative timeout unsupported")
+	}
+	if req.ChainDepth < 0 || req.ChainDepth > maxAllowedTimerChainDepth || req.MaxChainDepth < 0 || req.MaxChainDepth > maxAllowedTimerChainDepth {
+		return errors.New("beesuh: invalid chain_depth")
+	}
+	if len(req.TargetKey) > 256 || strings.ContainsRune(req.TargetKey, 0) {
+		return errors.New("beesuh: invalid target_key")
+	}
+	if !validModelTier(req.ModelTier) {
+		return errors.New("beesuh: model_tier must be empty, light, or deep")
 	}
 	if len(req.Prompt.Text)+len(req.Prompt.System)+len(req.Prompt.Schema) > 256<<10 {
 		return errors.New("beesuh: input exceeds 256 KiB")

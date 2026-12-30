@@ -11,14 +11,16 @@ import (
 // AgentProfile defines a versioned, named agent configuration backed by an
 // optional immutable ArtifactRef bundle.
 type AgentProfile struct {
-	AgentID        string       `json:"agent_id"`
-	Version        string       `json:"version,omitempty"`
-	BundleRef      *ArtifactRef `json:"bundle_ref,omitempty"`
-	System         string       `json:"system,omitempty"`
-	SkillsDir      string       `json:"skills_dir,omitempty"`
-	Memory         bool         `json:"memory,omitempty"`
-	AllowedTools   []string     `json:"allowed_tools,omitempty"`
-	CompatibleFrom []string     `json:"compatible_from,omitempty"`
+	AgentID        string            `json:"agent_id"`
+	Version        string            `json:"version,omitempty"`
+	BundleRef      *ArtifactRef      `json:"bundle_ref,omitempty"`
+	System         string            `json:"system,omitempty"`
+	SkillsDir      string            `json:"skills_dir,omitempty"`
+	Memory         bool              `json:"memory,omitempty"`
+	AllowedTools   []string          `json:"allowed_tools,omitempty"`
+	CompatibleFrom []string          `json:"compatible_from,omitempty"`
+	DefaultTier    string            `json:"default_tier,omitempty"`
+	ModelTiers     map[string]string `json:"model_tiers,omitempty"`
 }
 
 // Validate checks bounds and immutability invariants on an AgentProfile.
@@ -37,6 +39,14 @@ func (p AgentProfile) Validate() error {
 	if len(p.System) > 16<<10 {
 		return errors.New("beesuh: agent profile system prompt exceeds 16 KiB")
 	}
+	if !validModelTier(p.DefaultTier) {
+		return errors.New("beesuh: agent profile default_tier must be empty, light, or deep")
+	}
+	for tier, prov := range p.ModelTiers {
+		if tier == "" || !validModelTier(tier) || !model.ValidProviderID(prov) {
+			return errors.New("beesuh: invalid agent profile model_tiers entry")
+		}
+	}
 	return nil
 }
 
@@ -51,6 +61,11 @@ type compiledAgentProfile struct {
 func (n *nativeEngine) compileAgentProfile(p AgentProfile) (*compiledAgentProfile, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
+	}
+	for tier, prov := range p.ModelTiers {
+		if _, ok := n.clients[prov]; !ok {
+			return nil, errors.New("beesuh: agent profile model_tiers references unconfigured provider for tier " + tier)
+		}
 	}
 	skills := map[string]string{}
 	if p.SkillsDir != "" {
@@ -108,6 +123,55 @@ func (r *Runtime) RegisterAgentProfile(p AgentProfile) (string, error) {
 	r.native.agentProfiles[p.AgentID] = compiled
 	r.native.profileMu.Unlock()
 	return compiled.profileDigest, nil
+}
+
+// AgentProfileSummary describes an active registered AgentProfile without
+// exposing raw skill contents or secrets.
+type AgentProfileSummary struct {
+	AgentID       string            `json:"agent_id"`
+	Version       string            `json:"version,omitempty"`
+	ProfileDigest string            `json:"profile_digest"`
+	BundleRef     *ArtifactRef      `json:"bundle_ref,omitempty"`
+	Memory        bool              `json:"memory,omitempty"`
+	AllowedTools  []string          `json:"allowed_tools,omitempty"`
+	DefaultTier   string            `json:"default_tier,omitempty"`
+	ModelTiers    map[string]string `json:"model_tiers,omitempty"`
+}
+
+// ListAgentProfiles returns all registered AgentProfiles in sorted order.
+func (r *Runtime) ListAgentProfiles() []AgentProfileSummary {
+	if r.native == nil {
+		return nil
+	}
+	r.native.profileMu.RLock()
+	ids := make([]string, 0, len(r.native.agentProfiles))
+	for id := range r.native.agentProfiles {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]AgentProfileSummary, 0, len(ids))
+	for _, id := range ids {
+		p := r.native.agentProfiles[id]
+		var tiers map[string]string
+		if len(p.spec.ModelTiers) > 0 {
+			tiers = make(map[string]string, len(p.spec.ModelTiers))
+			for k, v := range p.spec.ModelTiers {
+				tiers[k] = v
+			}
+		}
+		out = append(out, AgentProfileSummary{
+			AgentID:       p.spec.AgentID,
+			Version:       p.spec.Version,
+			ProfileDigest: p.profileDigest,
+			BundleRef:     p.spec.BundleRef,
+			Memory:        p.spec.Memory,
+			AllowedTools:  slices.Clone(p.spec.AllowedTools),
+			DefaultTier:   p.spec.DefaultTier,
+			ModelTiers:    tiers,
+		})
+	}
+	r.native.profileMu.RUnlock()
+	return out
 }
 
 func (n *nativeEngine) lookupAgentProfile(agentID string) (*compiledAgentProfile, bool) {

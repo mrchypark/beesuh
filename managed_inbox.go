@@ -37,6 +37,7 @@ func managedMigrations() []managedsql.Migration {
 		managedInboxMigration,
 		managedPendingMigration,
 		longRunningKernelMigration(4),
+		alwaysOnRuntimeMigration(5),
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Version < all[j].Version })
 	return all

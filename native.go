@@ -35,14 +35,17 @@ const (
 // NativeOptions configures the in-process assistant. Credentials are never
 // persisted. Tool capabilities are operator configuration, never model input.
 type NativeOptions struct {
-	Provider          model.Config
-	Providers         map[string]model.Config
-	DefaultProvider   string
-	ToolGateway       *toolgateway.Config
-	ToolGateways      map[string]toolgateway.Config
-	AgentProfiles     map[string]AgentProfile
-	System, SkillsDir string
-	Memory            bool
+	Provider           model.Config
+	Providers          map[string]model.Config
+	DefaultProvider    string
+	ModelTiers         map[string]string
+	ToolGateway        *toolgateway.Config
+	ToolGateways       map[string]toolgateway.Config
+	AgentProfiles      map[string]AgentProfile
+	System, SkillsDir  string
+	Memory             bool
+	Timers             bool
+	MaxTimerChainDepth int
 	// BrowserImage is an operator-trusted Lightpanda Docker image pinned by digest.
 	BrowserImage string
 	// BrowserCDP is a trusted, operator-managed Lightpanda WebSocket endpoint.
@@ -120,6 +123,12 @@ func newNativeConfigured(opts NativeOptions) (*nativeEngine, error) {
 	if opts.MaxTurns < 1 || opts.MaxTurns > 64 || opts.MaxContextBytes < 4096 || opts.MaxContextBytes > 1<<20 || opts.MaxOutputTokens < 0 || opts.MaxOutputTokens > 16384 || len(opts.System) > 16<<10 {
 		return nil, errors.New("beesuh: invalid native turn, context, output or system limits")
 	}
+	if opts.MaxTimerChainDepth == 0 {
+		opts.MaxTimerChainDepth = defaultMaxTimerChainDepth
+	}
+	if opts.MaxTimerChainDepth < 0 || opts.MaxTimerChainDepth > maxAllowedTimerChainDepth {
+		return nil, errors.New("beesuh: invalid max timer chain depth")
+	}
 	n := &nativeEngine{opts: opts, clients: map[string]*model.Client{}, bindings: map[string]string{}, stateBindings: map[string]string{}, schemas: map[string]*jsonschema.Schema{}, skills: map[string]string{}, gatewayTools: map[string]bool{}, agentProfiles: map[string]*compiledAgentProfile{}, named: len(opts.Providers) > 0}
 	if opts.BrowserCDP != "" {
 		var err error
@@ -164,6 +173,15 @@ func newNativeConfigured(opts NativeOptions) (*nativeEngine, error) {
 	if _, ok := n.clients[n.opts.DefaultProvider]; !ok {
 		return nil, errors.New("beesuh: default provider is not configured")
 	}
+	for tier, prov := range opts.ModelTiers {
+		if tier == "" || !validModelTier(tier) {
+			return nil, errors.New("beesuh: model_tiers keys must be light or deep")
+		}
+		if _, ok := n.clients[prov]; !ok {
+			return nil, fmt.Errorf("beesuh: model tier %q references unconfigured provider %q", tier, prov)
+		}
+	}
+	n.opts.ModelTiers = maps.Clone(opts.ModelTiers)
 	n.toolGateways = make(map[string]*toolgateway.Gateway)
 	n.opts.ToolGateways = make(map[string]toolgateway.Config)
 	if len(opts.ToolGateways) > 64 || (len(opts.ToolGateways) > 0 && opts.ToolGateway != nil) {
@@ -214,6 +232,9 @@ func newNativeConfigured(opts NativeOptions) (*nativeEngine, error) {
 		return nil, errors.New("beesuh: static instructions and tools exceed context budget")
 	}
 	n.profile = digest([]any{"native-v3", n.opts.System, n.opts.Memory, n.tools, n.skills})
+	if n.opts.Timers {
+		n.profile = digest([]any{n.profile, "timers-v1"})
+	}
 	if len(n.toolGateways) > 0 {
 		specs := map[string]any{}
 		for id, cfg := range n.opts.ToolGateways {
@@ -246,6 +267,29 @@ func (n *nativeEngine) selectedProvider(id string) string {
 	}
 	return id
 }
+
+func (n *nativeEngine) selectedProviderFor(req Request) string {
+	if req.Provider != "" {
+		return req.Provider
+	}
+	tier := req.ModelTier
+	if ap, ok := n.lookupAgentProfile(req.AgentID); ok {
+		if tier == "" {
+			tier = ap.spec.DefaultTier
+		}
+		if tier != "" && ap.spec.ModelTiers != nil {
+			if p, ok := ap.spec.ModelTiers[tier]; ok && p != "" {
+				return p
+			}
+		}
+	}
+	if tier != "" && n.opts.ModelTiers != nil {
+		if p, ok := n.opts.ModelTiers[tier]; ok && p != "" {
+			return p
+		}
+	}
+	return n.opts.DefaultProvider
+}
 func (n *nativeEngine) compatibleProfile(profile string) bool {
 	if profile == n.profile {
 		return true
@@ -261,7 +305,7 @@ func (n *nativeEngine) compatibleProfile(profile string) bool {
 }
 
 func (n *nativeEngine) validate(req Request) error {
-	if _, ok := n.clients[n.selectedProvider(req.Provider)]; !ok {
+	if _, ok := n.clients[n.selectedProviderFor(req)]; !ok {
 		return errors.New("beesuh: provider is not configured")
 	}
 	// One bounded journal record per message fits Rhiza's replicated mutation limit,
@@ -287,7 +331,7 @@ func (r *Runtime) appendJournal(ctx context.Context, req Request, kind string, v
 }
 
 func (r *Runtime) runNative(ctx context.Context, req Request, sessionID string, schema *jsonschema.Schema) (Result, error) {
-	out := Result{Provider: r.native.selectedProvider(req.Provider), RequestID: req.RequestID, SessionID: sessionID, MessageID: "msg_" + digest([]string{req.WorkspaceID, req.RequestID})[:32], State: "succeeded"}
+	out := Result{Provider: r.native.selectedProviderFor(req), RequestID: req.RequestID, SessionID: sessionID, MessageID: "msg_" + digest([]string{req.WorkspaceID, req.RequestID})[:32], State: "succeeded"}
 	output, err := r.nativeLoop(ctx, req, sessionID, schema)
 	cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -346,7 +390,7 @@ func (n *nativeEngine) systemPromptWith(baseSystem string, skills map[string]str
 
 func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string, schema *jsonschema.Schema) (json.RawMessage, error) {
 	n := r.native
-	providerID := n.selectedProvider(req.Provider)
+	providerID := n.selectedProviderFor(req)
 	stateBinding := n.stateBindings[providerID]
 	remoteBinding := n.bindings[providerID]
 	baseTools := n.toolsFor(req.AgentID)
@@ -892,7 +936,7 @@ func (r *Runtime) completeModel(ctx context.Context, req Request, sessionID, sta
 		return model.Response{}, "", err
 	}
 	n := r.native
-	client := n.clients[n.selectedProvider(req.Provider)]
+	client := n.clients[n.selectedProviderFor(req)]
 	var activeConnection Connection
 	if r.opts.RequireIdentity {
 		unlock, err := r.lockSession(ctx, "connection\x00"+req.ConnectionID)

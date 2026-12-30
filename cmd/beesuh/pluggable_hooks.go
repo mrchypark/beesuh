@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -223,4 +224,42 @@ func newWebhookToolExecutor(conn beesuh.Connection, endpoint, bearerToken string
 		}
 		return json.RawMessage(trimmed), nil
 	})
+}
+
+// postOutcome delivers async run outcomes (terminal or awaiting_approval) to
+// the configured OutcomeWebhookURL using HTTP Basic client auth.
+func (s *serviceConfig) postOutcome(ctx context.Context, out beesuh.Outcome) {
+	if s.OutcomeWebhookURL == "" {
+		return
+	}
+	secret, err := s.readClientSecret()
+	if err != nil {
+		slog.Error("beesuh: outcome webhook secret unreadable", "error", err)
+		return
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.OutcomeWebhookURL, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	idemKey := out.WorkspaceID + ":" + out.RequestID + ":" + out.State
+	if out.PendingApproval != nil && out.PendingApproval.CallID != "" {
+		idemKey += ":" + out.PendingApproval.CallID
+	}
+	req.Header.Set("Idempotency-Key", idemKey)
+	req.SetBasicAuth(url.QueryEscape(s.ClientID), url.QueryEscape(secret))
+	resp, err := s.client.Do(req)
+	if err != nil {
+		slog.Error("beesuh: outcome webhook delivery failed", "workspace", out.WorkspaceID, "request", out.RequestID, "error", err)
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		slog.Error("beesuh: outcome webhook returned non-2xx", "workspace", out.WorkspaceID, "request", out.RequestID, "status", resp.StatusCode)
+	}
 }

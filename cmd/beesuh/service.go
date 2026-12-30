@@ -32,6 +32,7 @@ type serviceConfig struct {
 	UserInfoURL           string                              `json:"userinfo_url"`
 	DelegatedAuthURL      string                              `json:"delegated_auth_url,omitempty"`
 	CredentialResolverURL string                              `json:"credential_resolver_url,omitempty"`
+	OutcomeWebhookURL     string                              `json:"outcome_webhook_url,omitempty"`
 	ToolGateways          map[string]serviceToolGatewayConfig `json:"tool_gateways,omitempty"`
 	ClientID              string                              `json:"client_id"`
 	ClientSecretFile      string                              `json:"client_secret_file"`
@@ -60,7 +61,7 @@ func loadService(filename string) (*serviceConfig, error) {
 	}
 	defer f.Close()
 	var s serviceConfig
-	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || (s.CredentialResolverURL != "" && !secureEndpoint(s.CredentialResolverURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
+	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || (s.CredentialResolverURL != "" && !secureEndpoint(s.CredentialResolverURL)) || (s.OutcomeWebhookURL != "" && !secureEndpoint(s.OutcomeWebhookURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
 		return nil, errors.New("invalid OAuth service configuration")
 	}
 	s.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: noServiceRedirect}
@@ -370,6 +371,9 @@ func (s *serviceConfig) configure(o *beesuh.Options) error {
 	}
 	if s.DelegatedAuthURL != "" {
 		o.PrepareAsync = s.prepareAsync
+	}
+	if s.OutcomeWebhookURL != "" {
+		o.OnOutcome = s.postOutcome
 	}
 	return nil
 }

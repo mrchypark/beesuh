@@ -224,6 +224,77 @@ func TestPluggableCredentialResolverAndScopedToolGateway(t *testing.T) {
 	}
 }
 
+func TestOutcomeWebhookDelivery(t *testing.T) {
+	var seenIdemp, seenUser string
+	var received beesuh.Outcome
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "beesuh-client" || p != "secret-123" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		seenUser = u
+		seenIdemp = r.Header.Get("Idempotency-Key")
+		_ = json.NewDecoder(r.Body).Decode(&received)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer hookSrv.Close()
+
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "secret")
+	_ = os.WriteFile(secretPath, []byte("secret-123\n"), 0o600)
+	cfgPath := filepath.Join(dir, "service.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"issuer":              hookSrv.URL,
+		"introspection_url":   hookSrv.URL + "/introspect",
+		"userinfo_url":        hookSrv.URL + "/userinfo",
+		"outcome_webhook_url": hookSrv.URL + "/outcomes",
+		"client_id":           "beesuh-client",
+		"client_secret_file":  secretPath,
+		"audience":            "beesuh-api",
+		"required_scopes":     []string{"openid"},
+	})
+	_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+
+	svc, err := loadService(cfgPath)
+	if err != nil {
+		t.Fatalf("loadService: %v", err)
+	}
+	opts := beesuh.Options{
+		Native: &beesuh.NativeOptions{
+			Providers:       map[string]model.Config{"default": {BaseURL: "https://api.example.invalid/v1", Model: "m"}},
+			DefaultProvider: "default",
+		},
+	}
+	if err := svc.configure(&opts); err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+	if opts.OnOutcome == nil {
+		t.Fatal("expected OnOutcome to be wired when outcome_webhook_url is set")
+	}
+	opts.OnOutcome(context.Background(), beesuh.Outcome{
+		WorkspaceID:     "ws-1",
+		AgentID:         "watcher",
+		TargetKey:       "doc:1",
+		RequestID:       "evt_1",
+		State:           "awaiting_approval",
+		PendingApproval: &beesuh.ToolApproval{CallID: "call-1"},
+	})
+	if seenUser != "beesuh-client" || seenIdemp != "ws-1:evt_1:awaiting_approval:call-1" || received.TargetKey != "doc:1" {
+		t.Fatalf("unexpected awaiting_approval webhook delivery: user=%q idemp=%q out=%+v", seenUser, seenIdemp, received)
+	}
+	opts.OnOutcome(context.Background(), beesuh.Outcome{
+		WorkspaceID: "ws-1",
+		AgentID:     "watcher",
+		TargetKey:   "doc:1",
+		RequestID:   "evt_1",
+		State:       "succeeded",
+	})
+	if seenUser != "beesuh-client" || seenIdemp != "ws-1:evt_1:succeeded" || received.TargetKey != "doc:1" {
+		t.Fatalf("unexpected terminal webhook delivery: user=%q idemp=%q out=%+v", seenUser, seenIdemp, received)
+	}
+}
+
 func TestChatroomHTTPAdapterTurnsSinkAndBodyLoader(t *testing.T) {
 	var sinkReceived []byte
 	var sinkAuth, sinkEncoding string

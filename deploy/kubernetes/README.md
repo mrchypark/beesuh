@@ -9,21 +9,30 @@ voter in process. Do not apply this directory's Local StatefulSet or add a
 database sidecar. Three Ready Pods do not by themselves prove quorum or
 application failover. Check voter membership and cross-Pod linearizable reads.
 
-### Rhiza v0.55.1 deployment checks
+### Rhiza v0.56.3 deployment checks
 
-Match the Beesuh binary's Rhiza dependency, Operator and profile `InitImage`
-to v0.55.1. Stop if a template or historical recipe still selects an older version.
+Check the Beesuh binary for Go SDK v0.56.3. The independently released
+[Operator and init image](rhiza/) use v0.1.6 (OCI chart 0.1.6).
 Verify the installed CRDs and RBAC with the administrator and confirm that
 only one Operator watches the target namespace. Do not modify shared CRDs
 or another application's watcher. Use a dedicated namespace, private runtime
 Secret and isolated VersityGW bucket/prefix with `before-ack` durability.
 
-Keep `automaticRecovery: "OFF"` for the baseline and use the top-level
-`WriterImage`, `Service`, and `Policy` fields in `V1Alpha2RuntimeProfile`.
-Do not add removed `EmbeddedRuntime`, `GuardOnly`, or `SQLSecret` fields.
+Keep `automaticRecovery: "OFF"` for the baseline. Neither sample configures
+a guarded writer. Do not add removed `EmbeddedRuntime`, `GuardOnly`, or
+`SQLSecret` fields.
 If quorum is lost or the recovery generation changes, stop business traffic and follow
 the [recovery boundaries](../../docs/ha-operations.md) before any activation.
 See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
+
+### Guarded recovery
+
+For a separate disposable [guarded recovery drill](https://github.com/mrchypark/rhiza/blob/v0.56.3/docs/guarded-before-ack-recovery.md),
+use an immutable profile Secret with top-level `WriterImage` (Beesuh digest),
+`Service` and `Policy`, a digest-pinned init image, dedicated RBAC and a stable
+Service targeting the readiness and authenticated `/recovery/probe` port.
+Manual cutover can permanently fence the original generation even with
+automatic recovery off. Do not initiate it on shared data.
 
 ### Managed modes
 
@@ -105,7 +114,7 @@ the PVC profile below can be converted to managed mode by scaling replicas.
 
 ## Local single-node profile
 
-Current source uses Rhiza v0.55.1; the v0.30.3 and image-validation details below
+Current source uses Rhiza v0.56.3; the v0.30.3 and image-validation details below
 are historical and do not establish the current source or image's Kubernetes
 runtime, PVC recovery, or upgrade behavior. See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 

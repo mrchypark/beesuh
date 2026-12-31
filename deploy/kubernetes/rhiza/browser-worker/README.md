@@ -18,7 +18,7 @@ Keep credentials and private rendered files out of the launcher context.
 set -eu
 : "${IMAGE:?}" "${PLATFORM:?}" "${NS:?}" "${LOGICAL_ID:?}" "${OUT:?}"
 sample=deploy/kubernetes/rhiza/browser-worker
-docker buildx build --platform "$PLATFORM" --load -t "$IMAGE" \
+docker buildx build --build-arg RHIZA_OBJSTORE_TAGS=s3 --platform "$PLATFORM" --load -t "$IMAGE" \
   --build-context worker-launcher="$sample" -f "$sample/Dockerfile" .
 # Publish through your registry workflow; use the resulting immutable digest below.
 umask 077

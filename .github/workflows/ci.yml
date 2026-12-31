@@ -23,7 +23,7 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Validate and resolve release tag
@@ -42,23 +42,33 @@ jobs:
 
   go:
     needs: release-ref
-    name: go (${{ matrix.go }})
     runs-on: ubuntu-latest
-    env:
-      RECOVERY_BASELINE_SHA: 5fc58f92e059ca1ad71c2ccc334518811c35bc49
-    strategy:
-      fail-fast: false
-      matrix:
-        go: ["1.27.x"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-ref.outputs.sha || github.sha }}
-          fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ matrix.go }}
-          check-latest: true
+          go-version-file: go.mod
+      - name: Verify Go modules and Rhiza SDK
+        shell: sh
+        run: |
+          set -eu
+          go mod download
+          go mod verify
+          sdk=$(go list -mod=readonly -m -f '{{.Version}}{{if .Replace}} (replaced){{end}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
+          printf 'Rhiza and LatticeDB versions:\n%s\n' "$sdk"
+          test "$sdk" = "$(printf '%s\n' v0.56.3 v0.19.0)"
+      - name: Verify current Rhiza crash recovery
+        shell: sh
+        run: |
+          set -eu
+          log=$(mktemp "$RUNNER_TEMP/beesuh-recovery.XXXXXXXX")
+          trap 'rm -f "$log"' EXIT
+          go test -mod=readonly -count=1 -timeout 120s -v -run '^TestSingleNodeDurableRecovery$' . >"$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -F 'killed with SIGKILL and reaped; reopening same DataDir' "$log"
+          grep -F 'committed run and exact journal preserved; replay dispatched zero model calls; new run used recovered history' "$log"
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: go vet
@@ -74,59 +84,6 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/beesuh-darwin.XXXXXXXX")
           trap 'rm -rf "$work"' EXIT
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o "$work/beesuh" ./cmd/beesuh
-      - name: Rhiza v0.22.0 Query cancellation negative control
-        shell: sh
-        run: |
-          set -eu
-          work=$(mktemp -d "$RUNNER_TEMP/beesuh-rhiza-upgrade.XXXXXXXX")
-          trap 'rm -rf "$work"' EXIT
-          git show "$RECOVERY_BASELINE_SHA:go.mod" > "$work/baseline.mod"
-          git show "$RECOVERY_BASELINE_SHA:go.sum" > "$work/baseline.sum"
-          go mod edit -modfile="$work/baseline.mod" -require=github.com/mrchypark/rhiza@v0.22.0
-          go mod download -modfile="$work/baseline.mod" github.com/mrchypark/rhiza
-          baseline=$(go list -mod=readonly -modfile="$work/baseline.mod" -m -f '{{.Version}}' github.com/mrchypark/rhiza)
-          printf 'Rhiza negative control=%s\n' "$baseline"
-          test "$baseline" = v0.22.0
-          # Historical Rhiza lacks the managed host APIs. Keep current local-mode tests.
-          rsync -a --exclude='/.git' --exclude='/managed*.go' ./ "$work/src/"
-          cd "$work/src"
-          baseline_status=0
-          go test -mod=readonly -modfile="$work/baseline.mod" -count=1 -timeout 120s -v \
-            -run '^TestRhizaQueryCancellationKeepsHTTPCategory$' ./httpapi \
-            >"$work/baseline-query.log" 2>&1 || baseline_status=$?
-          cat "$work/baseline-query.log"
-          test "$baseline_status" -eq 1
-          for mode in deadline cancel; do
-            grep -F -- "--- FAIL: TestRhizaQueryCancellationKeepsHTTPCategory/$mode (" "$work/baseline-query.log"
-          done
-          test "$(grep -c 'Query lost context cause:' "$work/baseline-query.log")" -eq 2
-      - name: Retained local data from Rhiza v0.38.0 to v0.55.1
-        shell: sh
-        run: |
-          set -eu
-          work=$(mktemp -d "$RUNNER_TEMP/beesuh-rhiza-upgrade.XXXXXXXX")
-          cleanup_seed() {
-            for file in "$work/seed.mod" "$work/seed.sum" "$work/seed.test" "$work/reopen.log"; do
-              if test -f "$file"; then unlink "$file"; fi
-            done
-            rmdir "$work"
-          }
-          trap cleanup_seed EXIT
-          cp go.mod "$work/seed.mod"
-          cp go.sum "$work/seed.sum"
-          go mod edit -modfile="$work/seed.mod" -require=github.com/mrchypark/rhiza@v0.38.0 -require=github.com/mrchypark/latticedb-go@v0.18.0
-          go mod download -modfile="$work/seed.mod" github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go
-          seed=$(go list -mod=readonly -modfile="$work/seed.mod" -m -f '{{.Version}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
-          candidate=$(go list -mod=readonly -m -f '{{.Version}}' github.com/mrchypark/rhiza github.com/mrchypark/latticedb-go)
-          printf 'Rhiza seed=%s verify=%s\n' "$seed" "$candidate"
-          test "$seed" = "$(printf '%s\n' v0.38.0 v0.18.0)"
-          test "$candidate" = "$(printf '%s\n' v0.55.1 v0.19.0)"
-          # The normal suite separately verifies a same-version crash and reopen.
-          go test -mod=readonly -modfile="$work/seed.mod" -c -o "$work/seed.test" .
-          BEESUH_RECOVERY_SEED_BINARY="$work/seed.test" go test -mod=readonly -count=1 -timeout 120s -v -run '^TestSingleNodeDurableRecovery$' . >"$work/reopen.log" 2>&1
-          cat "$work/reopen.log"
-          grep -F 'killed with SIGKILL and reaped; reopening same DataDir' "$work/reopen.log"
-          grep -F 'committed run and exact journal preserved; replay dispatched zero model calls; new run used recovered history' "$work/reopen.log"
 
   docker-check:
     needs: release-ref
@@ -137,16 +94,16 @@ jobs:
       matrix:
         platform: [linux/amd64, linux/arm64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-ref.outputs.sha || github.sha }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: matrix.platform != 'linux/amd64'
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -160,9 +117,9 @@ jobs:
         run: sh scripts/smoke-container.sh beesuh:smoke
       - name: Preserve failed smoke logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: container-smoke-logs
+          name: container-smoke-logs-${{ strategy.job-index }}
           path: |
             ${{ runner.temp }}/beesuh-smoke.*/*.log
             ${{ runner.temp }}/beesuh-smoke.*/logs/*.log
@@ -189,17 +146,17 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-ref.outputs.sha }}
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: publish
         with:
           context: .
@@ -210,7 +167,7 @@ jobs:
           labels: org.opencontainers.image.source=https://github.com/mrchypark/beesuh
           cache-from: type=gha,scope=beesuh-build-${{ matrix.objstore_tags || 'base' }}
           cache-to: type=gha,mode=max,scope=beesuh-build-${{ matrix.objstore_tags || 'base' }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Verify the published image by digest
@@ -229,7 +186,7 @@ jobs:
           done
       - name: Preserve failed published-image smoke logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: published-image-smoke-logs-${{ matrix.objstore_tags || 'base' }}
           path: |

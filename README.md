@@ -45,12 +45,12 @@ go run ./cmd/beesuh \
 
 ### 기존 Rhiza 데이터의 업그레이드
 
-현재 [go.mod](go.mod)는 Rhiza v0.55.1을 사용합니다. 이전 버전의 로컬 복구와 운영 제약은 [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)를
-참고하세요. 같은 Beesuh 소스로 v0.38.0 데이터를 만든 뒤
-SIGKILL하고 v0.40.0에서 다시 여는 로컬 검사는 통과했습니다. 다만 v0.40.0의 압축·
-inline archive tail은 새 클러스터용 선택 기능이며 이전 리더가 열 수 없습니다.
+현재 [go.mod](go.mod)는 Rhiza v0.56.3을 사용합니다. CI의 `TestSingleNodeDurableRecovery`는
+프로세스를 SIGKILL로 종료한 뒤 **같은 버전**으로 데이터 디렉터리를 다시 엽니다.
+실행 결과와 저널이 보존되고 재요청 시 모델을 다시 호출하지 않으며 새 요청이 복구된 대화 기록을 사용하는지 확인합니다.
+이 검사는 버전 간 업그레이드를 보장하지 않습니다. [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)는 과거 검증 기록입니다.
 기존 데이터와 바이너리를 보존하고, 기존 클러스터에는 새 저장 형식을 임의로 켜지 마세요.
-관리형 예제는 자동 복구를 끈 상태입니다. [Embedded writer 수동 복구 시험](deploy/kubernetes/README.md#embedded-writer-disposable-manual-drill)은
+관리형 예제는 자동 복구를 끈 상태입니다. [Embedded writer 수동 복구 시험](deploy/kubernetes/README.md#guarded-recovery)은
 원본 세대를 영구 봉인하므로 별도 폐기용 환경에서만 수행하세요. Pod 교체나 연속 재해 복구와는 다릅니다.
 
 **과거 검증:** 같은 Beesuh 소스를 각각 Rhiza v0.30.3과 v0.37.0으로 빌드해
@@ -218,6 +218,7 @@ Local 아카이브 복구 기능을 추가하거나 볼륨 손실을 복구하�
 
 관리형 배포는 [공식 Rhiza Operator와 Beesuh 통합 런타임](deploy/kubernetes/rhiza/)을
 사용합니다. 각 Beesuh Pod 안에서 Rhiza voter가 실행되므로 별도 DB 사이드카는 필요 없습니다.
+S3 예제를 쓰려면 이미지 빌드 시 `--build-arg RHIZA_OBJSTORE_TAGS=s3`를 지정하세요. 기본 빌드에는 S3가 포함되지 않습니다.
 
 - `-managed-passive`는 런타임 상태만 확인하는 모드입니다.
 - `-managed-inbox`는 신뢰할 수 있는 운영자가 작업을 접수하고 접수 결과를 확인하는
@@ -473,7 +474,7 @@ GOWORK=off go build ./cmd/beesuh
 ```
 
 Go 코드는 `gofmt`로 정리합니다.
-CI는 Go 검사(`gofmt`, `go vet`, `go test`, `go test -race`), Rhiza 업그레이드 호환 검사, 컨테이너 빌드·실행 검사를 수행합니다.
+CI는 Go 검사(`gofmt`, `go vet`, `go test`, `go test -race`), Rhiza 동일 버전 비정상 종료 후 복구 검사, 컨테이너 빌드·실행 검사를 수행합니다.
 
 ## 라이선스
 

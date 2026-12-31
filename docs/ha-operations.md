@@ -2,6 +2,9 @@
 
 ## 관리형 실행 모드
 
+[배포 예제](../deploy/kubernetes/rhiza/)는 Go SDK v0.56.3과 별도 릴리스인 Operator·초기화 이미지 v0.1.6을 사용합니다.
+오브젝트 스토리지는 빌드할 때 해당 공급자 태그(`s3`, `gcs`, `azure`)를 지정해야 합니다. S3 예제는 `go build -tags s3 ./cmd/beesuh` 또는 Docker 빌드 인자 `--build-arg RHIZA_OBJSTORE_TAGS=s3`를 사용하세요.
+
 Rhiza Operator가 주입한 환경에서는 모든 Pod가 같은 클러스터의 voter로
 동작합니다. voter 준비 상태와 업무를 실행할 권한은 별개입니다.
 
@@ -25,9 +28,9 @@ native 런타임에서 별도로 관리합니다.
   사용할 수 없습니다. 두 모드 모두 대화 요청에 `Prefer: respond-async`를
   지정할 수 있습니다.
 
-## Rhiza v0.55.1: Embedded writer와 복구 경계
+## Rhiza v0.56.3: Embedded writer와 복구 경계
 
-현재 관리형 예제는 최상위 `WriterImage`/`Service`/`Policy` 필드와 `automaticRecovery: "OFF"` 구성을 사용합니다(제거된 `EmbeddedRuntime`, `GuardOnly`, `SQLSecret` 필드는 사용하지 마세요).
+관리형 예제는 `automaticRecovery: "OFF"`이며 가드 복구를 구성하지 않습니다. 가드 복구를 별도로 구성할 때만 프로필 최상위에 `WriterImage`·`Service`·`Policy`를 함께 지정합니다. 기존 `GuardOnly` 필드는 사용하지 마세요.
 아래 인계는 **기존 클러스터의 SQL 이력이 이어질 때만** 적용합니다.
 voter 하나를 교체하는 절차로 정족수를 잃은 클러스터를 복구하지 마세요.
 
@@ -40,7 +43,7 @@ voter 하나를 교체하는 절차로 정족수를 잃은 클러스터를 복�
 기존 세대의 쓰기 차단, 승인한 작업과 복구 데이터의 일치, 미확정 외부 호출의
 처리 여부를 확인하기 전에는 인계·활성화·재전송을 중단하세요.
 [이전 v0.40.0 통합 평가](rhiza-0.40.0-assessment.md)와
-[격리된 수동 복구 시험 절차](../deploy/kubernetes/README.md#embedded-writer-disposable-manual-drill)를 구분하세요.
+[격리된 수동 복구 시험 절차](../deploy/kubernetes/README.md#guarded-recovery)를 구분하세요.
 시험용 Service에 복구 주석을 붙이면 원본 세대가 **영구 봉인**됩니다.
 공유 환경에 적용하지 마세요. 자동 복구가 꺼져 있어도 이 수동 전환은 가능하며,
 연속 재해 복구를 제공하지 않습니다. 전환 뒤에는 Service UID가 유지되고 CR UID가
@@ -177,7 +180,7 @@ BEESUH_HA_S3_ENDPOINT=127.0.0.1:9000 \
 BEESUH_HA_S3_BUCKET=beesuh-ha \
 BEESUH_HA_S3_ACCESS=... \
 BEESUH_HA_S3_SECRET=... \
-go test -run '^TestHAThreeVotersReplicateAndSurviveOneNodeLoss$' .
+go test -tags s3 -run '^TestHAThreeVotersReplicateAndSurviveOneNodeLoss$' .
 ```
 
 이 테스트는 3-voter 복제, 한 voter 종료 뒤 남은 2-voter quorum의 쓰기와 읽기를

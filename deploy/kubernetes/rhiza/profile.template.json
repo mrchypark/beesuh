@@ -1,6 +1,6 @@
 {
   "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
-  "InitImage": "ghcr.io/mrchypark/rhiza-operator:v0.55.1",
+  "InitImage": "ghcr.io/mrchypark/rhiza-operator@sha256:b93de7906233cc292c6cb666f1f732a3b0a762bd39c0a272c80319a4f97eb836",
   "PeerPort": 9000,
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "ProfileSecretName": "beesuh-runtime",

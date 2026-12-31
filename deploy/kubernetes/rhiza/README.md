@@ -9,10 +9,25 @@ one Pod. The [Kiri worker test](../../../docs/kiri-beesuh-worker-2026-12-15.md)
 used a single container with Lightpanda; the base worker sample omits CDP.
 For browser tools, see the [single-container build and overlay](browser-worker/).
 
-Use the v0.55.1 Operator, init image and Go SDK together. The [cluster](cluster.yaml)
+Use the [v0.56.3 Go SDK](https://github.com/mrchypark/rhiza/releases/tag/v0.56.3) with the independently published
+[Operator v0.1.6](https://github.com/mrchypark/rhiza/releases/tag/operator/v0.1.6).
+Use Helm, yq v4, jq and kubectl for the read-only CRD check. It pulls the
+OCI chart by digest, not the older 0.1.5 chart in the SDK. The chart ships
+one CRD, `rhizaclusters.rhiza.mrchypark.dev` (v1alpha2).
+
+- Chart: `oci://ghcr.io/mrchypark/charts/rhiza-operator@sha256:fb7ccc834312697110618fe668c01f4e1154700613d3dac4e068eb67a35d5b89` (0.1.6).
+- Controller and `InitImage`: `ghcr.io/mrchypark/rhiza-operator@sha256:b93de7906233cc292c6cb666f1f732a3b0a762bd39c0a272c80319a4f97eb836`. Set Helm `image.tag` to `v0.1.6@sha256:b93de7906233cc292c6cb666f1f732a3b0a762bd39c0a272c80319a4f97eb836` to pin the default controller tag to the same index.
+- Linux manifests: amd64 `sha256:e0ae580aa2f3f5f0dec5c117038ef5ab734a7a5be88acdcdde92bddcfd32d21b`, arm64 `sha256:774a47bcc22c11d66d147a18d9b9c285c2ff4348b32ae2efcf19f79594ffccf4`.
+
+The [cluster](cluster.yaml)
 runs three embedded voters, not three independent chat workers. Follow the
 [Kiri setup and measured recovery](../../../docs/kiri-beesuh-verified-2026-12-15.md)
 for the namespace-scoped operator, CRDs, RBAC and isolated storage prerequisites.
+
+Build the application image with the provider enabled. For the supplied S3
+profile use `docker build --build-arg RHIZA_OBJSTORE_TAGS=s3 -t beesuh:s3 .`
+from the repository root (or `go build -tags s3 ./cmd/beesuh`). The default
+untagged build cannot open S3. Runtime settings alone cannot enable it.
 
 1. Replace the test namespace, logical ID and image in a copy of the manifest.
    Use the Beesuh image on every node. Keep the explicit container args: they
@@ -41,10 +56,10 @@ kube_beesuh get pods
 Use private Pod port-forwards for the [authenticated inbox and manual handoff](../../../docs/rhiza-0.37.0-assessment.md#staged-managed-inbox-not-job-execution).
 Readiness is not proof of a three-voter membership. Verify the roster and
 linearizable reads across Pods. Do not expose the operator token to tenants.
-Deleting this CR alone leaves orphaned resources; clean up the dedicated
+CR deletion does not guarantee workload preservation; clean up the dedicated
 namespace, test-only cluster bindings and disposable storage separately.
 
-## Optional Rhiza v0.55.1 settings
+## Optional Rhiza v0.56.3 settings
 
 - **`TmpSizeLimitMiB`**: Explicitly caps the `/tmp` `emptyDir` volume (default `256`, max `8192` MiB) to prevent ephemeral-storage evictions during large checkpoints or worker runs.
 - **`objstore_archive_inline` (`inline-s2-v1`)**: New clusters only (requires `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` / `objstore_archive_compression: true`). Reduces S3 object count and transfer size, but older leaders cannot read inline archives. Do not enable on existing clusters.

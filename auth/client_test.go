@@ -462,7 +462,7 @@ func TestOAuthClientRetryPersistenceAtExpiryPersistsRotatedRefresh(t *testing.T)
 }
 
 func TestOAuthClientSerializesPersistenceAndCancellation(t *testing.T) {
-	entered := make(chan struct{})
+	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	client, err := OAuthClient(nil, func(context.Context) (*oauth2.Token, error) {
 		select {

@@ -29,6 +29,7 @@ type workerConfig struct {
 	options             beesuh.Options
 	service             *serviceConfig
 	chatroom            *chatroomAdapterConfig
+	peerAffinity        *peerAffinityConfig
 	writeTimeout        time.Duration
 	readyRequiresActive bool
 }

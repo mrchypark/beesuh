@@ -86,6 +86,19 @@ func serveManagedMultiWorker(ctx context.Context, address string, tokenFile stri
 		return err
 	}
 
+	var apiHandler http.Handler = api
+	if cfg.peerAffinity.enabled() {
+		relayTimeout := cfg.writeTimeout
+		if relayTimeout <= 0 {
+			relayTimeout = 5*time.Minute + 2*httpapi.WriteBudget
+		}
+		relay, relayErr := startPeerAffinityRelay(lifetime, *cfg.peerAffinity, address, relayTimeout)
+		if relayErr != nil {
+			return relayErr
+		}
+		apiHandler = gatePeerAffinityAuth(relay.Wrap(stripPeerHopHeader(api)), token)
+	}
+
 	probes := passiveHandler(managedHost.Host())
 	mux := http.NewServeMux()
 	if cfg.chatroom != nil {
@@ -95,7 +108,7 @@ func serveManagedMultiWorker(ctx context.Context, address string, tokenFile stri
 		}
 		mux.Handle("/v1/chatroom/", chatHandler)
 	}
-	mux.Handle("/v1/", api)
+	mux.Handle("/v1/", apiHandler)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")

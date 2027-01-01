@@ -73,6 +73,11 @@ func run() (err error) {
 		managedWorker            = flag.Bool("managed-worker", false, "serve managed inbox and native chat. POST /managed/activate with owner and epoch after handoff. Before non-genesis handoff, POST /managed/drain on old worker or verify termination, reconcile inflight effects, then send X-Beesuh-Handoff: drained-and-reconciled on /managed/submit")
 		managedMultiWorker       = flag.Bool("managed-multi-worker", false, "serve Active-Active multi-worker peers on a managed Rhiza cluster using durable per-session and per-target leases (no single-owner handoff)")
 		workerLeaseTTL           = flag.Duration("worker-lease-ttl", 0, "distributed session/task lease TTL in -managed-multi-worker mode (default 30s)")
+		peerAffinityDNS          = flag.String("peer-affinity-dns", "", "optional headless Service DNS name for peercache session affinity in -managed-multi-worker mode")
+		peerAffinitySelf         = flag.String("peer-affinity-self", "", "optional reachable URL for this peer (defaults to http://$POD_IP:<listen-port>)")
+		peerAffinityPort         = flag.Int("peer-affinity-port", 0, "optional peer HTTP port for DNS discovery (defaults to -listen port)")
+		peerAffinitySecretFile   = flag.String("peer-affinity-secret-file", "", "optional shared secret file (>=32 bytes) to authenticate X-Beesuh-Peer-Hop and prevent client spoofing")
+		peerAffinityInterval     = flag.Duration("peer-affinity-interval", 0, "optional DNS membership refresh interval for peer affinity (default 10s)")
 		managedWorkerReadyActive = flag.Bool("managed-worker-ready-requires-active", false, "return 503 on /readyz while a -managed-worker replica is inactive so traffic Services route /v1/* only to the active owner (use a publishNotReadyAddresses headless Service for /managed/* control)")
 		managedPassive           = flag.Bool("managed-passive", false, "run the operator-managed Rhiza host with probes only; business is disabled")
 		managedInbox             = flag.Bool("managed-inbox", false, "run fenced inbox admission without job execution (default with Rhiza managed identity)")
@@ -88,6 +93,25 @@ func run() (err error) {
 	}
 	if explicitFlag("worker-lease-ttl") && !*managedMultiWorker {
 		return errors.New("-worker-lease-ttl requires -managed-multi-worker")
+	}
+	for _, pf := range []string{"peer-affinity-dns", "peer-affinity-self", "peer-affinity-port", "peer-affinity-secret-file", "peer-affinity-interval"} {
+		if explicitFlag(pf) && !*managedMultiWorker {
+			return fmt.Errorf("-%s requires -managed-multi-worker", pf)
+		}
+	}
+	if explicitFlag("peer-affinity-dns") && strings.TrimSpace(*peerAffinityDNS) == "" {
+		return errors.New("-peer-affinity-dns cannot be empty")
+	}
+	for _, pf := range []string{"peer-affinity-self", "peer-affinity-port", "peer-affinity-secret-file", "peer-affinity-interval"} {
+		if explicitFlag(pf) && strings.TrimSpace(*peerAffinityDNS) == "" {
+			return fmt.Errorf("-%s requires -peer-affinity-dns", pf)
+		}
+	}
+	if explicitFlag("peer-affinity-port") && (*peerAffinityPort <= 0 || *peerAffinityPort > 65535) {
+		return errors.New("-peer-affinity-port must be between 1 and 65535")
+	}
+	if explicitFlag("peer-affinity-interval") && *peerAffinityInterval <= 0 {
+		return errors.New("-peer-affinity-interval must be positive")
 	}
 	if explicitFlag("service") && ((!*managedWorker && !*managedMultiWorker) || explicitFlag("service-config")) {
 		return errors.New("-service requires -managed-worker or -managed-multi-worker and cannot be combined with -service-config")
@@ -129,7 +153,9 @@ func run() (err error) {
 		}
 		var incompatible string
 		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "managed-multi-worker" || f.Name == "worker-lease-ttl" || f.Name == "managed-token-file" || f.Name == "listen" || workerFlag(f.Name) {
+			if f.Name == "managed-multi-worker" || f.Name == "worker-lease-ttl" || f.Name == "managed-token-file" || f.Name == "listen" ||
+				f.Name == "peer-affinity-dns" || f.Name == "peer-affinity-self" || f.Name == "peer-affinity-port" || f.Name == "peer-affinity-secret-file" || f.Name == "peer-affinity-interval" ||
+				workerFlag(f.Name) {
 				return
 			}
 			if incompatible == "" {
@@ -329,10 +355,21 @@ func run() (err error) {
 		if *browserCDP != "" && !filepath.IsAbs(*dataDir) {
 			return errors.New("managed CDP requires an absolute persistent -data-dir")
 		}
+		var affinity *peerAffinityConfig
+		if strings.TrimSpace(*peerAffinityDNS) != "" {
+			affinity = &peerAffinityConfig{
+				DNSHost:    *peerAffinityDNS,
+				Port:       *peerAffinityPort,
+				SelfAddr:   *peerAffinitySelf,
+				SecretFile: *peerAffinitySecretFile,
+				Interval:   *peerAffinityInterval,
+			}
+		}
 		return serveManagedMultiWorker(ctx, *listen, *managedTokenFile, &workerConfig{
 			options:      options,
 			service:      service,
 			chatroom:     chatroomCfg,
+			peerAffinity: affinity,
 			writeTimeout: write,
 		})
 	}

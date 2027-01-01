@@ -26,6 +26,10 @@ spec:
               - "-listen"
               - "0.0.0.0:8080"
               - "-managed-multi-worker"
+              - "-peer-affinity-dns"
+              - "beesuh-peers.beesuh-multi-worker-example.svc.cluster.local"
+              - "-peer-affinity-secret-file"
+              - "/config/peer-hop-secret"
               - "-service-config"
               - "/config/service.json"
               - "-providers"
@@ -37,6 +41,10 @@ spec:
             env:
               - {name: SSL_CERT_FILE, value: /ca/ca.pem}
               - {name: GOMEMLIMIT, value: 1536MiB}
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             resources:
               requests: {cpu: 500m, memory: 512Mi}
               limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 512Mi}
@@ -63,6 +71,19 @@ metadata:
   name: beesuh
   namespace: beesuh-multi-worker-example
 spec:
+  selector:
+    app.kubernetes.io/instance: beesuh
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Headless peer discovery Service for opt-in peercache session affinity.
+apiVersion: v1
+kind: Service
+metadata:
+  name: beesuh-peers
+  namespace: beesuh-multi-worker-example
+spec:
+  clusterIP: None
   selector:
     app.kubernetes.io/instance: beesuh
   ports:

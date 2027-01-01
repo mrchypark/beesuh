@@ -38,6 +38,7 @@ func managedMigrations() []managedsql.Migration {
 		managedPendingMigration,
 		longRunningKernelMigration(4),
 		alwaysOnRuntimeMigration(5),
+		multiWorkerLeaseMigration(6),
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Version < all[j].Version })
 	return all

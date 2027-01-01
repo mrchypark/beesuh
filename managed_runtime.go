@@ -22,8 +22,8 @@ import (
 // must drain the previous worker before handoff and retain the host until
 // Close returns. CDP requires a dedicated persistent marker directory.
 func OpenManaged(ctx context.Context, opts Options, host *managedsql.Host, owner string, epoch int64) (*Runtime, error) {
-	if host == nil || !managedText(owner, 256) || epoch <= 0 || opts.Storage != nil {
-		return nil, errors.New("beesuh: managed runtime requires host, owner, positive epoch and no direct storage")
+	if host == nil || !managedText(owner, 256) || epoch <= 0 || opts.Storage != nil || opts.WorkerID != "" {
+		return nil, errors.New("beesuh: managed runtime requires host, owner, positive epoch and no direct storage or WorkerID")
 	}
 	if opts.Native == nil {
 		return nil, errors.New("beesuh: managed runtime requires a native backend")

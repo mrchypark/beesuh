@@ -75,6 +75,12 @@ type Options struct {
 	// background async tasks so host control planes can bridge notifications,
 	// approval queues, or chat replies without polling.
 	OnOutcome func(context.Context, Outcome)
+	// WorkerID enables Active-Active multi-worker mode with durable per-session
+	// and per-target distributed leases. Leave empty for single-owner mode.
+	WorkerID string
+	// LeaseTTL configures the distributed session/task lease duration in
+	// multi-worker mode (default 30s).
+	LeaseTTL time.Duration
 }
 
 type Request struct {
@@ -157,6 +163,9 @@ type runtimeDB interface {
 }
 
 func Open(ctx context.Context, opts Options) (*Runtime, error) {
+	if opts.WorkerID != "" {
+		return nil, errors.New("beesuh: WorkerID is only valid with OpenManagedPeer")
+	}
 	return openRuntime(ctx, opts, nil)
 }
 
@@ -165,6 +174,9 @@ func Open(ctx context.Context, opts Options) (*Runtime, error) {
 func (r *Runtime) CheckManagedOwner(ctx context.Context) error {
 	if db, ok := r.db.(interface{ checkOwner(context.Context) error }); ok {
 		return db.checkOwner(ctx)
+	}
+	if r.isMultiWorker() {
+		return r.checkActiveLeases(ctx)
 	}
 	return nil
 }
@@ -259,7 +271,7 @@ func openRuntime(ctx context.Context, opts Options, db runtimeDB) (*Runtime, err
 		// Surviving reservations therefore represent pre-dispatch work only.
 		err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: `DELETE FROM capacity_run_reservations`}})
 	}
-	if err == nil {
+	if err == nil && !r.isMultiWorker() {
 		// A run left mid-flight by a crash is unresolved evidence, so its workspace
 		// fence starts closed for it and recovery stays explicit. The evidence is
 		// recorded per workspace rather than in one runtime-wide flag: a crash in
@@ -272,6 +284,8 @@ func openRuntime(ctx context.Context, opts Options, db runtimeDB) (*Runtime, err
 				r.runFenced[row[0].(string)] = struct{}{}
 			}
 		}
+	} else if err == nil {
+		r.runFenced = make(map[string]struct{})
 	}
 	if err == nil {
 		var pending bool
@@ -350,7 +364,7 @@ func alwaysOnRuntimeMigration(version int64) rhiza.Migration {
 }
 
 func storageMigrations() []rhiza.Migration {
-	return []rhiza.Migration{coreSchemaMigration(), longRunningKernelMigration(2), alwaysOnRuntimeMigration(3)}
+	return []rhiza.Migration{coreSchemaMigration(), longRunningKernelMigration(2), alwaysOnRuntimeMigration(3), multiWorkerLeaseMigration(4)}
 }
 
 func waitStorageReady(ctx context.Context, db *rhiza.DB) error {
@@ -443,6 +457,15 @@ func (r *Runtime) Run(ctx context.Context, req Request) (result Result, resultEr
 		return Result{}, err
 	}
 	defer unlock()
+	if r.isMultiWorker() {
+		leases, err := r.acquireRunLeases(ctx, req)
+		if err != nil {
+			return Result{}, err
+		}
+		var releaseLeases func()
+		ctx, releaseLeases = r.startLeaseRenewal(ctx, leases)
+		defer releaseLeases()
+	}
 	if out, found, err := r.previous(ctx, req, hash); found || err != nil {
 		return out, err
 	}
@@ -603,6 +626,9 @@ func (r *Runtime) Recover(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
 	defer cancel()
+	if r.isMultiWorker() {
+		return r.recoverExpiredMultiWorkerRuns(ctx)
+	}
 	return r.recoverRuns(ctx)
 }
 

@@ -1,0 +1,69 @@
+# Active-Active multi-worker Beesuh cluster on the Rhiza Operator.
+# Every healthy replica serves /v1/* and runs background tasks concurrently on
+# independent (workspace, session_key, target_key) distributed leases.
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: beesuh
+  namespace: beesuh-multi-worker-example
+spec:
+  logicalID: beesuh-multi-worker-example
+  genesisIntent: Create
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef: {name: beesuh-runtime, key: runtime.json}
+  replicas: 3
+  automaticRecovery: "OFF"
+  deletionPolicy: Orphan
+  workload:
+    podTemplate:
+      spec:
+        # Optional: mount a static musl codex binary via initContainer + emptyDir
+        # so the beesuh container remains pure distroless/static.
+        containers:
+          - name: beesuh
+            image: ghcr.io/mrchypark/beesuh:v0.16.0-s3
+            args:
+              - "-listen"
+              - "0.0.0.0:8080"
+              - "-managed-multi-worker"
+              - "-service-config"
+              - "/config/service.json"
+              - "-providers"
+              - "/config/providers.json"
+              - "-token-budget-policy"
+              - "advisory"
+              - "-max-concurrent"
+              - "16"
+            env:
+              - {name: SSL_CERT_FILE, value: /ca/ca.pem}
+              - {name: GOMEMLIMIT, value: 1536MiB}
+            resources:
+              requests: {cpu: 500m, memory: 512Mi}
+              limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 512Mi}
+            ports:
+              - {name: http, containerPort: 8080, protocol: TCP}
+              - {name: peer-quic, containerPort: 9000, protocol: UDP}
+            readinessProbe:
+              httpGet: {path: /readyz, port: 8080}
+              timeoutSeconds: 4
+              periodSeconds: 5
+            volumeMounts:
+              - {name: config, mountPath: /config, readOnly: true}
+              - {name: trust, mountPath: /ca, readOnly: true}
+        volumes:
+          - name: config
+            secret: {secretName: beesuh-service-config}
+          - name: trust
+            configMap: {name: s3-ca}
+---
+# Single standard load-balanced Service: routes /v1/* across ALL healthy Pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: beesuh
+  namespace: beesuh-multi-worker-example
+spec:
+  selector:
+    app.kubernetes.io/instance: beesuh
+  ports:
+    - {name: http, port: 8080, targetPort: http}

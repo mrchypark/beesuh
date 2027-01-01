@@ -71,6 +71,8 @@ func run() (err error) {
 		interactive              = flag.Bool("interactive", false, "read direct chat messages, one line at a time")
 		listen                   = flag.String("listen", "", "HTTP listen address; direct chat requires -service-config, -backend native and -providers")
 		managedWorker            = flag.Bool("managed-worker", false, "serve managed inbox and native chat. POST /managed/activate with owner and epoch after handoff. Before non-genesis handoff, POST /managed/drain on old worker or verify termination, reconcile inflight effects, then send X-Beesuh-Handoff: drained-and-reconciled on /managed/submit")
+		managedMultiWorker       = flag.Bool("managed-multi-worker", false, "serve Active-Active multi-worker peers on a managed Rhiza cluster using durable per-session and per-target leases (no single-owner handoff)")
+		workerLeaseTTL           = flag.Duration("worker-lease-ttl", 0, "distributed session/task lease TTL in -managed-multi-worker mode (default 30s)")
 		managedWorkerReadyActive = flag.Bool("managed-worker-ready-requires-active", false, "return 503 on /readyz while a -managed-worker replica is inactive so traffic Services route /v1/* only to the active owner (use a publishNotReadyAddresses headless Service for /managed/* control)")
 		managedPassive           = flag.Bool("managed-passive", false, "run the operator-managed Rhiza host with probes only; business is disabled")
 		managedInbox             = flag.Bool("managed-inbox", false, "run fenced inbox admission without job execution (default with Rhiza managed identity)")
@@ -81,10 +83,16 @@ func run() (err error) {
 	)
 	flag.StringVar(serviceFile, "service", "", "managed worker OAuth2/OIDC service configuration file")
 	flag.Parse()
-	if explicitFlag("service") && (!*managedWorker || explicitFlag("service-config")) {
-		return errors.New("-service requires -managed-worker and cannot be combined with -service-config")
+	if *managedWorker && *managedMultiWorker {
+		return errors.New("-managed-worker and -managed-multi-worker are mutually exclusive")
 	}
-	if *managedWorker && (explicitFlag("service") || explicitFlag("service-config")) && strings.TrimSpace(*serviceFile) == "" {
+	if explicitFlag("worker-lease-ttl") && !*managedMultiWorker {
+		return errors.New("-worker-lease-ttl requires -managed-multi-worker")
+	}
+	if explicitFlag("service") && ((!*managedWorker && !*managedMultiWorker) || explicitFlag("service-config")) {
+		return errors.New("-service requires -managed-worker or -managed-multi-worker and cannot be combined with -service-config")
+	}
+	if (*managedWorker || *managedMultiWorker) && (explicitFlag("service") || explicitFlag("service-config")) && strings.TrimSpace(*serviceFile) == "" {
 		return errors.New("managed service requires a configuration file")
 	}
 	if explicitFlag("managed-worker-ready-requires-active") && !*managedWorker {
@@ -112,7 +120,34 @@ func run() (err error) {
 		}
 		*managedInbox = true
 	}
-	if injected && !*managedPassive && !*managedInbox {
+	if *managedMultiWorker {
+		if *managedPassive || explicitFlag("managed-inbox") {
+			return errors.New("-managed-multi-worker cannot be combined with -managed-passive or -managed-inbox")
+		}
+		if flag.NArg() != 0 || strings.TrimSpace(*listen) == "" {
+			return errors.New("-managed-multi-worker requires -listen and no positional arguments")
+		}
+		var incompatible string
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "managed-multi-worker" || f.Name == "worker-lease-ttl" || f.Name == "managed-token-file" || f.Name == "listen" || workerFlag(f.Name) {
+				return
+			}
+			if incompatible == "" {
+				incompatible = f.Name
+			}
+		})
+		if incompatible != "" {
+			return fmt.Errorf("-managed-multi-worker cannot be combined with -%s", incompatible)
+		}
+		config, configErr := managedruntime.AppConfigFromEnvironment()
+		if configErr != nil {
+			return fmt.Errorf("managed multi-worker requires a valid managed Rhiza environment: %w", configErr)
+		}
+		if !injected || config != nil {
+			return errors.New("managed multi-worker requires a valid managed Rhiza environment")
+		}
+	}
+	if injected && !*managedPassive && !*managedInbox && !*managedMultiWorker {
 		disabled := false
 		flag.Visit(func(f *flag.Flag) {
 			if f.Name == "managed-inbox" {
@@ -162,11 +197,11 @@ func run() (err error) {
 			return serveManaged(ctx, *listen, *managedInbox, *managedTokenFile, nil)
 		}
 	}
-	if *managedTokenFile != "" && !*managedWorker {
+	if *managedTokenFile != "" && !*managedWorker && !*managedMultiWorker {
 		return errors.New("-managed-token-file requires -managed-inbox")
 	}
 	var storage *rhiza.Config
-	if modeSet && !*managedWorker {
+	if modeSet && !*managedWorker && !*managedMultiWorker {
 		storage, err = managedruntime.AppConfigFromEnvironment()
 		if err != nil {
 			return fmt.Errorf("invalid Rhiza direct environment: %w", err)
@@ -205,10 +240,10 @@ func run() (err error) {
 		defer stop()
 		return beesuh.InitStorageWithConfig(ctx, *dataDir, storage)
 	}
-	if *listen != "" && !*managedWorker && (strings.TrimSpace(*serviceFile) == "" || strings.TrimSpace(*providersFile) == "") {
+	if *listen != "" && !*managedWorker && !*managedMultiWorker && (strings.TrimSpace(*serviceFile) == "" || strings.TrimSpace(*providersFile) == "") {
 		return errors.New("-listen requires -service-config and -providers")
 	}
-	if (*browserImage != "" || *browserCDP != "") && ((*listen != "" && !*managedWorker) || *serviceFile != "") {
+	if (*browserImage != "" || *browserCDP != "") && ((*listen != "" && !*managedWorker && !*managedMultiWorker) || *serviceFile != "") {
 		return errors.New("browser options require operator native mode")
 	}
 	if *serviceFile != "" && (*listen == "" || *providersFile == "") {
@@ -221,6 +256,7 @@ func run() (err error) {
 		MaxConcurrent: *maxConcurrent,
 		MaxWaiting:    *maxWaiting,
 		Timeout:       *timeout,
+		LeaseTTL:      *workerLeaseTTL,
 		Capacity: beesuh.CapacityLimits{RunsPerWorkspace: *retainedRuns, RunsGlobal: *totalRuns,
 			SessionsPerWorkspace: *retainedSessions, SessionsGlobal: *totalSessions,
 			ConnectionsPerWorkspace: *retainedConnections, ConnectionsGlobal: *totalConnections},
@@ -288,6 +324,17 @@ func run() (err error) {
 	write := *writeTimeout
 	if write <= 0 {
 		write = *timeout + 2*httpapi.WriteBudget
+	}
+	if *managedMultiWorker {
+		if *browserCDP != "" && !filepath.IsAbs(*dataDir) {
+			return errors.New("managed CDP requires an absolute persistent -data-dir")
+		}
+		return serveManagedMultiWorker(ctx, *listen, *managedTokenFile, &workerConfig{
+			options:      options,
+			service:      service,
+			chatroom:     chatroomCfg,
+			writeTimeout: write,
+		})
 	}
 	if *managedWorker {
 		if *browserCDP != "" && !filepath.IsAbs(*dataDir) {

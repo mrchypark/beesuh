@@ -43,6 +43,7 @@ type agentTaskPrompt struct {
 type agentTask struct {
 	workspace, requestID, principal, request, hash, state, failureCategory string
 	enqueuedAt                                                             int64
+	leaseEpoch                                                             int64
 }
 
 type agentTaskWorkerKey struct{}
@@ -386,6 +387,15 @@ func (r *Runtime) reconcileAgentTasks(ctx context.Context) error {
 	if err := r.CheckManagedOwner(ctx); err != nil {
 		return err
 	}
+	if r.isMultiWorker() {
+		if err := r.mutate(ctx, []rhiza.SQLStatement{
+			{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state NOT IN ('running','awaiting_approval'))`},
+			{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM run_cancellations WHERE run_cancellations.workspace=agent_tasks.workspace AND run_cancellations.request_id=agent_tasks.request_id)`},
+		}); err != nil {
+			return err
+		}
+		return r.reclaimExpiredAgentTasks(ctx)
+	}
 	return r.mutate(ctx, []rhiza.SQLStatement{
 		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state <> 'awaiting_approval')`},
 		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM run_cancellations WHERE run_cancellations.workspace=agent_tasks.workspace AND run_cancellations.request_id=agent_tasks.request_id)`},
@@ -525,14 +535,23 @@ func (r *Runtime) claimAgentTaskWithLimits(ctx context.Context, busySessions, bu
 	}
 	r.cancelMu.Lock()
 	defer r.cancelMu.Unlock()
-	cleanupStmts := []rhiza.SQLStatement{
-		{SQL: `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state <> 'awaiting_approval')`},
+	cleanupSQL := `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state <> 'awaiting_approval')`
+	if r.isMultiWorker() {
+		cleanupSQL = `DELETE FROM agent_tasks WHERE EXISTS (SELECT 1 FROM runs WHERE runs.workspace=agent_tasks.workspace AND runs.request_id=agent_tasks.request_id AND runs.state NOT IN ('running','awaiting_approval'))`
 	}
-	if noLocalInFlight {
+	cleanupStmts := []rhiza.SQLStatement{
+		{SQL: cleanupSQL},
+	}
+	if !r.isMultiWorker() && noLocalInFlight {
 		cleanupStmts = append(cleanupStmts, r.interruptedAgentTask())
 	}
 	if err := r.mutate(ctx, cleanupStmts); err != nil {
 		return agentTask{}, "", "", false, err
+	}
+	if r.isMultiWorker() {
+		if err := r.reclaimExpiredAgentTasks(ctx); err != nil {
+			return agentTask{}, "", "", false, err
+		}
 	}
 	rows, err := r.query(ctx, `SELECT workspace,request_id,principal,request,input_hash,state,failure_category,enqueued_at FROM agent_tasks WHERE state='queued' ORDER BY enqueued_at,workspace,request_id LIMIT 128`)
 	if err != nil || len(rows) == 0 {
@@ -548,10 +567,14 @@ func (r *Runtime) claimAgentTaskWithLimits(ctx context.Context, busySessions, bu
 		}
 		sk := task.workspace + "\x00" + task.requestID
 		tk := ""
+		sessionLeaseKey := "session\x00" + task.workspace + "\x00" + task.requestID
+		targetLeaseKey := ""
 		if decoded, decErr := decodeAgentTask(task.request); decErr == nil {
 			sk = task.workspace + "\x00" + decoded.SessionKey
+			sessionLeaseKey = "session\x00" + task.workspace + "\x00" + decoded.SessionKey
 			if decoded.TargetKey != "" {
 				tk = task.workspace + "\x00" + decoded.AgentID + "\x00" + decoded.TargetKey
+				targetLeaseKey = "target\x00" + task.workspace + "\x00" + decoded.AgentID + "\x00" + decoded.TargetKey
 			}
 		}
 		if busySessions[sk] || (tk != "" && busyTargets[tk]) {
@@ -567,9 +590,38 @@ func (r *Runtime) claimAgentTaskWithLimits(ctx context.Context, busySessions, bu
 			}
 			continue
 		}
-		err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: `UPDATE agent_tasks SET state='running' WHERE workspace=? AND request_id=? AND state='queued'`, Args: []any{task.workspace, task.requestID}, ExpectedRowsAffected: one()}})
-		if err != nil {
-			return agentTask{}, "", "", false, err
+		if r.isMultiWorker() {
+			nowMs := time.Now().UTC().UnixMilli()
+			untilMs := nowMs + r.leaseTTL().Milliseconds()
+			err = r.mutate(ctx, []rhiza.SQLStatement{{
+				SQL: `UPDATE agent_tasks
+SET state='running', lease_owner=?, lease_until=?, lease_epoch=lease_epoch+1
+WHERE workspace=? AND request_id=? AND state='queued'
+  AND NOT EXISTS (SELECT 1 FROM session_leases WHERE lease_key=? AND lease_until>?)
+  AND (?='' OR NOT EXISTS (SELECT 1 FROM session_leases WHERE lease_key=? AND lease_until>?))`,
+				Args: []any{
+					r.opts.WorkerID, untilMs, task.workspace, task.requestID,
+					sessionLeaseKey, nowMs, targetLeaseKey, targetLeaseKey, nowMs,
+				},
+				ExpectedRowsAffected: one(),
+			}})
+			if err != nil {
+				if capacityRejected(err) {
+					// Another peer claimed this task or holds its session/target lease.
+					continue
+				}
+				return agentTask{}, "", "", false, err
+			}
+			epRows, qerr := r.query(ctx, `SELECT lease_epoch FROM agent_tasks WHERE workspace=? AND request_id=? AND lease_owner=?`, task.workspace, task.requestID, r.opts.WorkerID)
+			if qerr != nil || len(epRows) != 1 {
+				continue
+			}
+			task.leaseEpoch = int64Val(epRows[0][0])
+		} else {
+			err = r.mutate(ctx, []rhiza.SQLStatement{{SQL: `UPDATE agent_tasks SET state='running' WHERE workspace=? AND request_id=? AND state='queued'`, Args: []any{task.workspace, task.requestID}, ExpectedRowsAffected: one()}})
+			if err != nil {
+				return agentTask{}, "", "", false, err
+			}
 		}
 		task.state = "running"
 		return task, sk, tk, true, nil
@@ -581,9 +633,14 @@ func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
 	if err := r.CheckManagedOwner(ctx); err != nil {
 		return
 	}
+	if r.isMultiWorker() && task.leaseEpoch > 0 {
+		var stopTaskLease func()
+		ctx, stopTaskLease = r.startTaskLeaseRenewal(ctx, task.workspace, task.requestID, task.leaseEpoch)
+		defer stopTaskLease()
+	}
 	req, err := decodeAgentTask(task.request)
 	if err != nil {
-		r.blockAgentTask(task.workspace, task.requestID, errors.Join(ErrInvalidInput, err))
+		r.blockAgentTaskWithLease(task.workspace, task.requestID, task.leaseEpoch, errors.Join(ErrInvalidInput, err))
 		return
 	}
 	base := ctx
@@ -599,7 +656,7 @@ func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
 			if ctx.Err() != nil {
 				return
 			}
-			r.blockAgentTask(task.workspace, task.requestID, err)
+			r.blockAgentTaskWithLease(task.workspace, task.requestID, task.leaseEpoch, err)
 			return
 		}
 	}
@@ -608,11 +665,11 @@ func (r *Runtime) processAgentTask(ctx context.Context, task agentTask) {
 		if ctx.Err() != nil {
 			return
 		}
-		r.blockAgentTask(task.workspace, task.requestID, err)
+		r.blockAgentTaskWithLease(task.workspace, task.requestID, task.leaseEpoch, err)
 		return
 	}
 	if prepared.WorkspaceID != task.workspace || prepared.RequestID != task.requestID || hash != task.hash {
-		r.blockAgentTask(task.workspace, task.requestID, ErrConflict)
+		r.blockAgentTaskWithLease(task.workspace, task.requestID, task.leaseEpoch, ErrConflict)
 		return
 	}
 	workerCtx := context.WithValue(base, agentTaskWorkerKey{}, true)
@@ -634,13 +691,19 @@ func (r *Runtime) finishAgentTask(ctx context.Context, task agentTask, runErr er
 	}
 	if errors.Is(runErr, ErrAwaitingApproval) {
 		cancelledJSON, _ := json.Marshal(Result{RequestID: task.requestID, State: "cancelled"})
+		leaseCond := ""
+		leaseArgs := []any{}
+		if r.isMultiWorker() && task.leaseEpoch > 0 {
+			leaseCond = " AND lease_owner=? AND lease_epoch=?"
+			leaseArgs = []any{r.opts.WorkerID, task.leaseEpoch}
+		}
 		if err := r.mutate(cleanup, []rhiza.SQLStatement{
 			// Case 1: Approval is still pending -> park task as awaiting_approval.
 			{
-				SQL: `UPDATE agent_tasks SET state='awaiting_approval'
-WHERE workspace=? AND request_id=? AND state='running'
+				SQL: `UPDATE agent_tasks SET state='awaiting_approval', lease_owner='', lease_until=0
+WHERE workspace=? AND request_id=? AND state='running'` + leaseCond + `
   AND EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status='pending')`,
-				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
+				Args: append(append([]any{task.workspace, task.requestID}, leaseArgs...), task.workspace, task.requestID),
 			},
 			// Case 2: Rejected before finishAgentTask ran -> cancel run and remove task.
 			{
@@ -651,9 +714,9 @@ WHERE workspace=? AND request_id=? AND state='awaiting_approval'
 			},
 			{
 				SQL: `DELETE FROM agent_tasks
-WHERE workspace=? AND request_id=? AND state='running'
+WHERE workspace=? AND request_id=? AND state='running'` + leaseCond + `
   AND EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status='rejected')`,
-				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
+				Args: append(append([]any{task.workspace, task.requestID}, leaseArgs...), task.workspace, task.requestID),
 			},
 			// Case 3: Approved before finishAgentTask ran -> clear parked run and its partial journal, then re-queue immediately.
 			{
@@ -670,10 +733,10 @@ WHERE workspace=? AND request_id=? AND state='awaiting_approval'
 				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
 			},
 			{
-				SQL: `UPDATE agent_tasks SET state='queued'
-WHERE workspace=? AND request_id=? AND state='running'
+				SQL: `UPDATE agent_tasks SET state='queued', lease_owner='', lease_until=0
+WHERE workspace=? AND request_id=? AND state='running'` + leaseCond + `
   AND NOT EXISTS (SELECT 1 FROM tool_approvals WHERE workspace=? AND request_id=? AND status IN ('pending','rejected'))`,
-				Args: []any{task.workspace, task.requestID, task.workspace, task.requestID},
+				Args: append(append([]any{task.workspace, task.requestID}, leaseArgs...), task.workspace, task.requestID),
 			},
 		}); err != nil {
 			slog.Error("beesuh: settling awaiting_approval agent task failed", "workspace", task.workspace, "request", task.requestID, "error", err)
@@ -683,6 +746,15 @@ WHERE workspace=? AND request_id=? AND state='running'
 		return
 	}
 	if len(rows) != 0 {
+		if r.isMultiWorker() && task.leaseEpoch > 0 {
+			if err := r.mutate(cleanup, []rhiza.SQLStatement{{
+				SQL:  `DELETE FROM agent_tasks WHERE workspace=? AND request_id=? AND lease_owner=? AND lease_epoch=?`,
+				Args: []any{task.workspace, task.requestID, r.opts.WorkerID, task.leaseEpoch},
+			}}); err != nil {
+				slog.Error("beesuh: deleting completed agent task failed", "workspace", task.workspace, "request", task.requestID, "error", err)
+			}
+			return
+		}
 		if err := r.deleteAgentTask(cleanup, task.workspace, task.requestID); err != nil {
 			slog.Error("beesuh: deleting completed agent task failed", "workspace", task.workspace, "request", task.requestID, "error", err)
 		}
@@ -703,17 +775,27 @@ WHERE workspace=? AND request_id=? AND state='running'
 		// Reconciliation distinguishes direct shutdown from managed handoff.
 		return
 	}
-	r.blockAgentTask(task.workspace, task.requestID, runErr)
+	r.blockAgentTaskWithLease(task.workspace, task.requestID, task.leaseEpoch, runErr)
 }
 
 func (r *Runtime) blockAgentTask(workspace, request string, err error) {
+	r.blockAgentTaskWithLease(workspace, request, 0, err)
+}
+
+func (r *Runtime) blockAgentTaskWithLease(workspace, request string, leaseEpoch int64, err error) {
 	category := FailureCategory(err)
 	if category == "" {
 		category = FailureUpstream
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := r.mutate(ctx, []rhiza.SQLStatement{{SQL: `UPDATE agent_tasks SET state='blocked',failure_category=? WHERE workspace=? AND request_id=? AND state='running'`, Args: []any{category, workspace, request}}}); err != nil {
+	sql := `UPDATE agent_tasks SET state='blocked',failure_category=?,lease_owner='',lease_until=0 WHERE workspace=? AND request_id=? AND state='running'`
+	args := []any{category, workspace, request}
+	if r.isMultiWorker() && leaseEpoch > 0 {
+		sql += ` AND lease_owner=? AND lease_epoch=?`
+		args = append(args, r.opts.WorkerID, leaseEpoch)
+	}
+	if err := r.mutate(ctx, []rhiza.SQLStatement{{SQL: sql, Args: args}}); err != nil {
 		slog.Error("beesuh: blocking agent task failed", "workspace", workspace, "request", request, "error", err)
 	}
 }

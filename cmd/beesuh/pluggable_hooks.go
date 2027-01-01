@@ -15,6 +15,7 @@ import (
 
 	"github.com/mrchypark/beesuh"
 	"github.com/mrchypark/beesuh/auth"
+	"github.com/mrchypark/beesuh/model"
 	"github.com/mrchypark/beesuh/toolgateway"
 )
 
@@ -32,41 +33,52 @@ func (s *serviceConfig) readClientSecret() (string, error) {
 	return v, nil
 }
 
-// resolveCredential calls the configured CredentialResolverURL to resolve a
-// scoped provider HTTP client or scoped toolgateway.Executor for conn.
-func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Connection) (beesuh.Credential, error) {
+type resolvedCredentialPayload struct {
+	AuthKind         string `json:"auth_kind,omitempty"`
+	BearerToken      string `json:"bearer_token,omitempty"`
+	CodexAccessToken string `json:"codex_access_token,omitempty"`
+	AccountID        string `json:"account_id,omitempty"`
+	PlanType         string `json:"plan_type,omitempty"`
+	ToolEndpoint     string `json:"tool_endpoint,omitempty"`
+}
+
+func (s *serviceConfig) fetchCredentialPayload(ctx context.Context, conn beesuh.Connection, refreshReason, previousAccountID string) (resolvedCredentialPayload, error) {
 	if s.CredentialResolverURL == "" {
-		return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
+		return resolvedCredentialPayload{}, beesuh.ErrConnectionUnavailable
 	}
 	secret, err := s.readClientSecret()
 	if err != nil {
-		return beesuh.Credential{}, err
+		return resolvedCredentialPayload{}, err
 	}
 	reqBody, err := json.Marshal(struct {
-		ConnectionID   string `json:"connection_id"`
-		OrganizationID string `json:"organization_id,omitempty"`
-		UserID         string `json:"user_id"`
-		WorkspaceID    string `json:"workspace_id"`
-		Kind           string `json:"kind"`
-		TargetID       string `json:"target_id"`
-		CredentialRef  string `json:"credential_ref"`
-		Generation     int64  `json:"generation"`
+		ConnectionID      string `json:"connection_id"`
+		OrganizationID    string `json:"organization_id,omitempty"`
+		UserID            string `json:"user_id"`
+		WorkspaceID       string `json:"workspace_id"`
+		Kind              string `json:"kind"`
+		TargetID          string `json:"target_id"`
+		CredentialRef     string `json:"credential_ref"`
+		Generation        int64  `json:"generation"`
+		RefreshReason     string `json:"refresh_reason,omitempty"`
+		PreviousAccountID string `json:"previous_account_id,omitempty"`
 	}{
-		ConnectionID:   conn.ID,
-		OrganizationID: conn.OrganizationID,
-		UserID:         conn.UserID,
-		WorkspaceID:    conn.WorkspaceID,
-		Kind:           conn.Kind,
-		TargetID:       conn.TargetID,
-		CredentialRef:  conn.CredentialRef,
-		Generation:     conn.Generation,
+		ConnectionID:      conn.ID,
+		OrganizationID:    conn.OrganizationID,
+		UserID:            conn.UserID,
+		WorkspaceID:       conn.WorkspaceID,
+		Kind:              conn.Kind,
+		TargetID:          conn.TargetID,
+		CredentialRef:     conn.CredentialRef,
+		Generation:        conn.Generation,
+		RefreshReason:     refreshReason,
+		PreviousAccountID: previousAccountID,
 	})
 	if err != nil {
-		return beesuh.Credential{}, auth.ErrUnavailable
+		return resolvedCredentialPayload{}, auth.ErrUnavailable
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.CredentialResolverURL, bytes.NewReader(reqBody))
 	if err != nil {
-		return beesuh.Credential{}, auth.ErrUnavailable
+		return resolvedCredentialPayload{}, auth.ErrUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -75,18 +87,18 @@ func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Conne
 	resp, err := s.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return beesuh.Credential{}, ctx.Err()
+			return resolvedCredentialPayload{}, ctx.Err()
 		}
-		return beesuh.Credential{}, auth.ErrUnavailable
+		return resolvedCredentialPayload{}, auth.ErrUnavailable
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
 	if err != nil || len(body) > 64<<10 {
-		return beesuh.Credential{}, auth.ErrUnavailable
+		return resolvedCredentialPayload{}, auth.ErrUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return beesuh.Credential{}, auth.ErrRateLimited
+			return resolvedCredentialPayload{}, auth.ErrRateLimited
 		}
 		var failure struct {
 			Code string `json:"error"`
@@ -94,29 +106,77 @@ func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Conne
 		if json.Unmarshal(body, &failure) == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 			switch failure.Code {
 			case "invalid_credentials", "invalid_token", "invalid_grant":
-				return beesuh.Credential{}, auth.ErrInvalidCredentials
+				return resolvedCredentialPayload{}, auth.ErrInvalidCredentials
 			case "access_denied", "forbidden", "insufficient_scope":
-				return beesuh.Credential{}, auth.ErrForbidden
+				return resolvedCredentialPayload{}, auth.ErrForbidden
 			}
 		}
 		if resp.StatusCode == http.StatusForbidden {
-			return beesuh.Credential{}, auth.ErrForbidden
+			return resolvedCredentialPayload{}, auth.ErrForbidden
 		}
 		// Bare 401 (e.g. rotated BasicAuth client secret) stays ErrUnavailable
 		// so healthy user connections are not flipped to needs_login.
-		return beesuh.Credential{}, auth.ErrUnavailable
+		return resolvedCredentialPayload{}, auth.ErrUnavailable
 	}
-	var resolved struct {
-		BearerToken  string `json:"bearer_token,omitempty"`
-		AccountID    string `json:"account_id,omitempty"`
-		ToolEndpoint string `json:"tool_endpoint,omitempty"`
-	}
+	var resolved resolvedCredentialPayload
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if dec.Decode(&resolved) != nil || dec.Decode(new(any)) != io.EOF {
-		return beesuh.Credential{}, auth.ErrUnavailable
+		return resolvedCredentialPayload{}, auth.ErrUnavailable
+	}
+	return resolved, nil
+}
+
+// resolveCredential calls the configured CredentialResolverURL to resolve a
+// scoped provider HTTP client, Codex OAuth source, or scoped toolgateway.Executor for conn.
+func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Connection) (beesuh.Credential, error) {
+	resolved, err := s.fetchCredentialPayload(ctx, conn, "", "")
+	if err != nil {
+		return beesuh.Credential{}, err
 	}
 	switch conn.Kind {
 	case "provider":
+		if resolved.AuthKind == "codex_oauth" || resolved.CodexAccessToken != "" {
+			accessToken := resolved.CodexAccessToken
+			if accessToken == "" {
+				accessToken = resolved.BearerToken
+			}
+			initial := model.CodexAuthTokens{
+				AccessToken: accessToken,
+				AccountID:   resolved.AccountID,
+				PlanType:    resolved.PlanType,
+			}
+			if err := initial.Validate(resolved.AccountID); err != nil {
+				return beesuh.Credential{}, auth.ErrInvalidCredentials
+			}
+			return beesuh.Credential{
+				AccountID: resolved.AccountID,
+				CodexAuth: func(tokenCtx context.Context, req model.CodexAuthRequest) (model.CodexAuthTokens, error) {
+					if req.Reason == "" || req.Reason == "initial" {
+						return initial, nil
+					}
+					refreshed, rerr := s.fetchCredentialPayload(tokenCtx, conn, req.Reason, req.PreviousAccountID)
+					if rerr != nil {
+						return model.CodexAuthTokens{}, rerr
+					}
+					if refreshed.AuthKind != "" && refreshed.AuthKind != "codex_oauth" {
+						return model.CodexAuthTokens{}, auth.ErrInvalidCredentials
+					}
+					tok := refreshed.CodexAccessToken
+					if tok == "" {
+						tok = refreshed.BearerToken
+					}
+					out := model.CodexAuthTokens{
+						AccessToken: tok,
+						AccountID:   refreshed.AccountID,
+						PlanType:    refreshed.PlanType,
+					}
+					if err := out.Validate(resolved.AccountID); err != nil {
+						return model.CodexAuthTokens{}, auth.ErrInvalidCredentials
+					}
+					return out, nil
+				},
+			}, nil
+		}
 		if !validBearer(resolved.BearerToken) {
 			return beesuh.Credential{}, auth.ErrInvalidCredentials
 		}

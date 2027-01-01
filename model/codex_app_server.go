@@ -57,7 +57,7 @@ func newAppServer(cfg Config) (*Client, error) {
 	if cfg.CodexAuth != nil && strings.TrimSpace(cfg.CodexAccountID) == "" {
 		return nil, errors.New("model: Codex app-server auth source requires an account ID")
 	}
-	return &Client{kind: "codex-app-server", command: command, model: cfg.Model, codexAuth: cfg.CodexAuth, codexAccountID: cfg.CodexAccountID}, nil
+	return &Client{kind: "codex-app-server", command: command, model: cfg.Model, reasoningEffort: cfg.ReasoningEffort, codexAuth: cfg.CodexAuth, codexAccountID: cfg.CodexAccountID}, nil
 }
 
 func (c *Client) completeAppServer(ctx context.Context, in Request) (Response, error) {
@@ -164,7 +164,11 @@ func (c *Client) completeAppServerSession(ctx context.Context, in Request, rpc *
 	if err != nil {
 		return Response{}, errors.New("model: encode Codex request failed")
 	}
-	turn, err := rpc.call(ctx, "turn/start", map[string]any{"threadId": threadID, "input": []any{map[string]any{"type": "text", "text": prompt}}, "outputSchema": json.RawMessage(codexOutputSchema), "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "readOnly"}, "environments": []any{}})
+	turnParams := map[string]any{"threadId": threadID, "input": []any{map[string]any{"type": "text", "text": prompt}}, "outputSchema": json.RawMessage(codexOutputSchema), "approvalPolicy": "never", "sandboxPolicy": map[string]any{"type": "readOnly"}, "environments": []any{}}
+	if c.reasoningEffort != "" {
+		turnParams["effort"] = c.reasoningEffort
+	}
+	turn, err := rpc.call(ctx, "turn/start", turnParams)
 	if err != nil {
 		return Response{}, err
 	}
@@ -189,7 +193,12 @@ func appServerArgs() []string {
 }
 
 func appServerEnv(home string) []string {
-	keys := map[string]bool{"PATH": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true}
+	keys := map[string]bool{
+		"PATH": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+		"HTTPS_PROXY": true, "HTTP_PROXY": true, "NO_PROXY": true,
+		"https_proxy": true, "http_proxy": true, "no_proxy": true,
+	}
 	var env []string
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")

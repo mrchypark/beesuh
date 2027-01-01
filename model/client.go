@@ -23,21 +23,23 @@ const (
 )
 
 type Config struct {
-	Kind           string          `json:"kind,omitempty"`
-	API            string          `json:"api,omitempty"`
-	BaseURL        string          `json:"base_url,omitempty"`
-	Model          string          `json:"model"`
-	APIKeyEnv      string          `json:"api_key_env,omitempty"`
-	Command        string          `json:"command,omitempty"`
-	CodexHome      string          `json:"codex_home,omitempty"`
-	APIKey         string          `json:"-"`
-	HTTPClient     *http.Client    `json:"-"`
-	CodexAuth      CodexAuthSource `json:"-"`
-	CodexAccountID string          `json:"-"`
+	Kind            string          `json:"kind,omitempty"`
+	API             string          `json:"api,omitempty"`
+	BaseURL         string          `json:"base_url,omitempty"`
+	Model           string          `json:"model"`
+	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
+	APIKeyEnv       string          `json:"api_key_env,omitempty"`
+	Command         string          `json:"command,omitempty"`
+	CodexHome       string          `json:"codex_home,omitempty"`
+	APIKey          string          `json:"-"`
+	HTTPClient      *http.Client    `json:"-"`
+	CodexAuth       CodexAuthSource `json:"-"`
+	CodexAccountID  string          `json:"-"`
 }
 
 type Client struct {
 	kind, api, command, codexHome string
+	reasoningEffort               string
 	codexAuth                     CodexAuthSource
 	codexAccountID                string
 	baseURL                       *url.URL
@@ -97,7 +99,19 @@ type Usage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
+func validReasoningEffort(v string) bool {
+	switch v {
+	case "", "none", "minimal", "low", "medium", "high", "xhigh":
+		return true
+	default:
+		return false
+	}
+}
+
 func New(cfg Config) (*Client, error) {
+	if !validReasoningEffort(cfg.ReasoningEffort) {
+		return nil, errors.New("model: unsupported reasoning_effort")
+	}
 	if cfg.Kind == "" {
 		cfg.Kind = "openai-compatible"
 	}
@@ -137,6 +151,9 @@ func New(cfg Config) (*Client, error) {
 	if cfg.API != "chat-completions" && cfg.API != "responses" && cfg.API != "anthropic" {
 		return nil, errors.New("model: unsupported API protocol")
 	}
+	if cfg.API == "anthropic" && cfg.ReasoningEffort != "" {
+		return nil, errors.New("model: reasoning_effort is not supported by anthropic protocol")
+	}
 	if cfg.Command != "" || cfg.CodexHome != "" {
 		return nil, errors.New("model: command and codex_home require codex-cli")
 	}
@@ -157,7 +174,7 @@ func New(cfg Config) (*Client, error) {
 		copy.Timeout = defaultTimeout
 	}
 	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("model: redirects are disabled") }
-	return &Client{kind: cfg.Kind, api: cfg.API, baseURL: u, apiKey: cfg.APIKey, model: cfg.Model, http: &copy}, nil
+	return &Client{kind: cfg.Kind, api: cfg.API, reasoningEffort: cfg.ReasoningEffort, baseURL: u, apiKey: cfg.APIKey, model: cfg.Model, http: &copy}, nil
 }
 
 func (c *Client) Complete(ctx context.Context, in Request) (Response, error) {
@@ -193,6 +210,9 @@ func (c *Client) Complete(ctx context.Context, in Request) (Response, error) {
 	}
 	if in.MaxTokens != 0 {
 		body["max_tokens"] = in.MaxTokens
+	}
+	if c.reasoningEffort != "" {
+		body["reasoning_effort"] = c.reasoningEffort
 	}
 	b, err := json.Marshal(body)
 	if err != nil {

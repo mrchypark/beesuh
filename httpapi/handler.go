@@ -325,6 +325,10 @@ func (h handler) authenticated(next http.Handler) http.Handler {
 		}
 		principal, err := h.authenticate(r)
 		if err != nil {
+			if errors.Is(err, beesuh.ErrInvalidInput) {
+				h.fail(w, err, beesuh.Result{State: "failed"})
+				return
+			}
 			status := http.StatusUnauthorized
 			if errors.Is(err, beesuh.ErrForbidden) {
 				status = http.StatusForbidden

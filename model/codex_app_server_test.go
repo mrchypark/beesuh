@@ -416,3 +416,32 @@ func TestCodexAppServerSessionUncanceledControls(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexAppServerReasoningEffortAndEnv(t *testing.T) {
+	var sent bytes.Buffer
+	rpc := &appServerRPC{in: &sent, scan: bufio.NewScanner(strings.NewReader(sessionTestWire))}
+	response, err := (&Client{model: "gpt-6.3-astra", reasoningEffort: "medium"}).completeAppServerSession(
+		context.Background(),
+		Request{Messages: []Message{{Role: "user", Content: "hi"}}},
+		rpc,
+		CodexAuthTokens{AccessToken: "tok", AccountID: "acc-1"},
+		t.TempDir(),
+	)
+	if err != nil || response.Message.Content != "ok" {
+		t.Fatalf("completeAppServerSession = (%+v, %v)", response, err)
+	}
+	if !strings.Contains(sent.String(), `"method":"turn/start"`) || !strings.Contains(sent.String(), `"effort":"medium"`) {
+		t.Fatalf("expected turn/start with effort=medium, got: %s", sent.String())
+	}
+
+	t.Setenv("SSL_CERT_FILE", "/ca/ca.pem")
+	t.Setenv("HTTPS_PROXY", "http://proxy.internal:8080")
+	t.Setenv("SECRET_SHOULD_NOT_LEAK", "nope")
+	env := strings.Join(appServerEnv("/tmp/home"), "\n")
+	if !strings.Contains(env, "SSL_CERT_FILE=/ca/ca.pem") || !strings.Contains(env, "HTTPS_PROXY=http://proxy.internal:8080") {
+		t.Fatalf("expected TLS/proxy env forwarded, got: %s", env)
+	}
+	if strings.Contains(env, "SECRET_SHOULD_NOT_LEAK") {
+		t.Fatalf("unexpected secret leaked into appServerEnv: %s", env)
+	}
+}

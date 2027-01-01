@@ -69,8 +69,8 @@ func loadProviders(path string, service bool) (map[string]Config, string, error)
 			if cfg.APIKeyEnv != "" || cfg.APIKey != "" || cfg.Command != "" || cfg.CodexHome != "" || cfg.CodexAuth != nil || cfg.CodexAccountID != "" {
 				return nil, "", errors.New("model: service providers forbid shared credentials and login stores")
 			}
-			if (cfg.Kind != "" && cfg.Kind != "openai-compatible" && cfg.Kind != "opencode-go" && cfg.Kind != "opencode-zen") || (cfg.API != "" && cfg.API != "chat-completions" && cfg.API != "responses") {
-				return nil, "", errors.New("model: service providers require Bearer-compatible HTTP providers")
+			if (cfg.Kind != "" && cfg.Kind != "openai-compatible" && cfg.Kind != "opencode-go" && cfg.Kind != "opencode-zen" && cfg.Kind != "codex-app-server") || (cfg.API != "" && cfg.API != "chat-completions" && cfg.API != "responses") {
+				return nil, "", errors.New("model: service providers require Bearer-compatible HTTP or codex-app-server providers")
 			}
 		}
 		if cfg.APIKeyEnv != "" {

@@ -25,6 +25,14 @@ type serviceToolGatewayConfig struct {
 	Tools []toolgateway.ToolSpec `json:"tools"`
 }
 
+// serviceEventIngestConfig enables opt-in OAuth2 client_credentials (M2M)
+// authentication exclusively on POST /v1/events.
+type serviceEventIngestConfig struct {
+	AllowedClientIDs []string `json:"allowed_client_ids"`
+	RequiredScopes   []string `json:"required_scopes"`
+	Audiences        []string `json:"audiences,omitempty"`
+}
+
 // Only trusted OAuth2/OIDC issuer settings belong in this file.
 type serviceConfig struct {
 	Issuer                string                              `json:"issuer"`
@@ -34,9 +42,11 @@ type serviceConfig struct {
 	CredentialResolverURL string                              `json:"credential_resolver_url,omitempty"`
 	OutcomeWebhookURL     string                              `json:"outcome_webhook_url,omitempty"`
 	ToolGateways          map[string]serviceToolGatewayConfig `json:"tool_gateways,omitempty"`
+	EventIngest           *serviceEventIngestConfig           `json:"event_ingest,omitempty"`
 	ClientID              string                              `json:"client_id"`
 	ClientSecretFile      string                              `json:"client_secret_file"`
-	Audience              string                              `json:"audience"`
+	Audience              string                              `json:"audience,omitempty"`
+	Audiences             []string                            `json:"audiences,omitempty"`
 	RequiredScopes        []string                            `json:"required_scopes"`
 	client                *http.Client
 }
@@ -45,6 +55,71 @@ func serviceUserID(issuer, subject string) string {
 	b, _ := json.Marshal([]string{issuer, subject})
 	sum := sha256.Sum256(b)
 	return "oidc_" + hex.EncodeToString(sum[:])
+}
+
+func serviceM2MUserID(issuer, clientID string) string {
+	b, _ := json.Marshal([]string{"m2m", issuer, clientID})
+	sum := sha256.Sum256(b)
+	return "m2m_" + hex.EncodeToString(sum[:])
+}
+
+func (s *serviceConfig) effectiveAudiences() []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 1+len(s.Audiences))
+	if s.Audience != "" {
+		seen[s.Audience] = true
+		out = append(out, s.Audience)
+	}
+	for _, a := range s.Audiences {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *serviceConfig) eventIngestAudiences() []string {
+	if s.EventIngest != nil && len(s.EventIngest.Audiences) > 0 {
+		return s.EventIngest.Audiences
+	}
+	return s.effectiveAudiences()
+}
+
+func (s *serviceConfig) isAllowedEventIngestClient(clientID string) bool {
+	if s.EventIngest == nil || !validServiceText(clientID) {
+		return false
+	}
+	for _, allowed := range s.EventIngest.AllowedClientIDs {
+		if allowed == clientID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *serviceConfig) isM2MClaims(c serviceClaims) bool {
+	if s.EventIngest == nil {
+		return false
+	}
+	if hasScopes(c.Scope, []string{"openid"}) {
+		return false
+	}
+	if c.Subject != "" && c.Subject != c.ClientID {
+		return false
+	}
+	return s.isAllowedEventIngestClient(c.ClientID) &&
+		c.hasAnyAudience(s.eventIngestAudiences()) &&
+		hasScopes(c.Scope, s.EventIngest.RequiredScopes)
+}
+
+func validServiceTexts(values []string) bool {
+	for _, v := range values {
+		if !validServiceText(v) {
+			return false
+		}
+	}
+	return true
 }
 func secureEndpoint(raw string) bool {
 	u, e := url.Parse(raw)
@@ -61,8 +136,19 @@ func loadService(filename string) (*serviceConfig, error) {
 	}
 	defer f.Close()
 	var s serviceConfig
-	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || (s.CredentialResolverURL != "" && !secureEndpoint(s.CredentialResolverURL)) || (s.OutcomeWebhookURL != "" && !secureEndpoint(s.OutcomeWebhookURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validServiceText(s.Audience) || !validScopes(s.RequiredScopes) {
+	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || (s.CredentialResolverURL != "" && !secureEndpoint(s.CredentialResolverURL)) || (s.OutcomeWebhookURL != "" && !secureEndpoint(s.OutcomeWebhookURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validScopes(s.RequiredScopes) {
 		return nil, errors.New("invalid OAuth service configuration")
+	}
+	if s.Audience != "" && !validServiceText(s.Audience) {
+		return nil, errors.New("invalid OAuth service configuration")
+	}
+	if !validServiceTexts(s.Audiences) || len(s.effectiveAudiences()) == 0 {
+		return nil, errors.New("invalid OAuth service configuration")
+	}
+	if s.EventIngest != nil {
+		if len(s.EventIngest.AllowedClientIDs) == 0 || !validServiceTexts(s.EventIngest.AllowedClientIDs) || !validScopes(s.EventIngest.RequiredScopes) || hasScopes(strings.Join(s.EventIngest.RequiredScopes, " "), []string{"openid"}) || !validServiceTexts(s.EventIngest.Audiences) {
+			return nil, errors.New("invalid OAuth service configuration")
+		}
 	}
 	s.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: noServiceRedirect}
 	return &s, nil
@@ -207,23 +293,34 @@ type serviceClaims struct {
 	TokenType string          `json:"token_type"`
 }
 
-func (c serviceClaims) hasAudience(want string) bool {
+func (c serviceClaims) hasAnyAudience(wants []string) bool {
+	if len(wants) == 0 {
+		return false
+	}
 	var one string
 	if json.Unmarshal(c.Audience, &one) == nil {
-		return one == want
+		for _, w := range wants {
+			if one == w {
+				return true
+			}
+		}
+		return false
 	}
 	var many []string
 	if json.Unmarshal(c.Audience, &many) != nil {
 		return false
 	}
 	for _, a := range many {
-		if a == want {
-			return true
+		for _, w := range wants {
+			if a == w {
+				return true
+			}
 		}
 	}
 	return false
 }
-func (s *serviceConfig) inspect(ctx context.Context, token, audience string, scopes []string) (serviceClaims, error) {
+
+func (s *serviceConfig) introspectRaw(ctx context.Context, token string) (serviceClaims, error) {
 	var c serviceClaims
 	if !validBearer(token) {
 		return c, beesuh.ErrUnauthenticated
@@ -232,13 +329,27 @@ func (s *serviceConfig) inspect(ctx context.Context, token, audience string, sco
 		return c, e
 	}
 	now := time.Now().Unix()
-	if !c.Active || !validServiceText(c.Subject) || (c.Issuer != "" && c.Issuer != s.Issuer) || !c.hasAudience(audience) || c.Expiry <= now || c.NotBefore > now || !hasScopes(c.Scope, scopes) || (c.TokenType != "" && !strings.EqualFold(c.TokenType, "Bearer")) {
+	if !c.Active || (c.Issuer != "" && c.Issuer != s.Issuer) || c.Expiry <= now || c.NotBefore > now || (c.TokenType != "" && !strings.EqualFold(c.TokenType, "Bearer")) {
+		return c, beesuh.ErrUnauthenticated
+	}
+	return c, nil
+}
+
+func (s *serviceConfig) inspect(ctx context.Context, token string, audiences, scopes []string) (serviceClaims, error) {
+	c, e := s.introspectRaw(ctx, token)
+	if e != nil {
+		return c, e
+	}
+	if !validServiceText(c.Subject) || !c.hasAnyAudience(audiences) || !hasScopes(c.Scope, scopes) {
 		return c, beesuh.ErrUnauthenticated
 	}
 	return c, nil
 }
 
 type serviceAccessKey struct{}
+type serviceAuthModeKey struct{}
+
+const serviceAuthModeM2MEventIngest = "m2m_event_ingest"
 
 // Request-scoped only: no token cache indexed by user, no persistence, and no
 // restart/background execution without a fresh authenticated request.
@@ -247,47 +358,128 @@ func (s *serviceConfig) authenticate(r *http.Request) (beesuh.Principal, error) 
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || !validBearer(parts[1]) {
 		return beesuh.Principal{}, beesuh.ErrUnauthenticated
 	}
-	p, e := s.verify(r.Context(), parts[1])
+	token := parts[1]
+	if s.EventIngest != nil && r.Method == http.MethodPost && r.URL.Path == "/v1/events" {
+		c, e := s.introspectRaw(r.Context(), token)
+		if e != nil {
+			return beesuh.Principal{}, e
+		}
+		if s.isM2MClaims(c) {
+			ws, agentID, err := peekEventIngestTarget(r)
+			if err != nil {
+				return beesuh.Principal{}, err
+			}
+			ctx := context.WithValue(r.Context(), serviceAccessKey{}, token)
+			ctx = context.WithValue(ctx, serviceAuthModeKey{}, serviceAuthModeM2MEventIngest)
+			*r = *r.WithContext(ctx)
+			return beesuh.Principal{
+				UserID:          serviceM2MUserID(s.Issuer, c.ClientID),
+				WorkspaceID:     ws,
+				AgentInstanceID: agentID,
+			}, nil
+		}
+		p, _, e := s.verifyHumanWithClaims(r.Context(), token, c)
+		if e != nil {
+			return beesuh.Principal{}, e
+		}
+		*r = *r.WithContext(context.WithValue(r.Context(), serviceAccessKey{}, token))
+		return p, nil
+	}
+	p, e := s.verify(r.Context(), token)
 	if e != nil {
 		return beesuh.Principal{}, e
 	}
-	*r = *r.WithContext(context.WithValue(r.Context(), serviceAccessKey{}, parts[1]))
+	*r = *r.WithContext(context.WithValue(r.Context(), serviceAccessKey{}, token))
 	return p, nil
 }
+
+func peekEventIngestTarget(r *http.Request) (string, string, error) {
+	const limit = 256 << 10
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return "", "", beesuh.ErrInvalidInput
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	var target struct {
+		WorkspaceID string `json:"workspace_id"`
+		AgentID     string `json:"agent_id"`
+	}
+	if err := json.Unmarshal(raw, &target); err != nil {
+		return "", "", beesuh.ErrInvalidInput
+	}
+	if !validServiceText(target.WorkspaceID) {
+		return "", "", beesuh.ErrInvalidInput
+	}
+	if target.AgentID != "" && !validServiceText(target.AgentID) {
+		return "", "", beesuh.ErrInvalidInput
+	}
+	return target.WorkspaceID, target.AgentID, nil
+}
+
 func (s *serviceConfig) verify(ctx context.Context, token string) (beesuh.Principal, error) {
 	p, _, e := s.verifyHuman(ctx, token)
 	return p, e
 }
 
 func (s *serviceConfig) verifyHuman(ctx context.Context, token string) (beesuh.Principal, serviceClaims, error) {
-	c, e := s.inspect(ctx, token, s.Audience, s.RequiredScopes)
+	c, e := s.introspectRaw(ctx, token)
 	if e != nil {
 		return beesuh.Principal{}, c, e
+	}
+	return s.verifyHumanWithClaims(ctx, token, c)
+}
+
+func (s *serviceConfig) verifyHumanWithClaims(ctx context.Context, token string, c serviceClaims) (beesuh.Principal, serviceClaims, error) {
+	if !validServiceText(c.Subject) || !c.hasAnyAudience(s.effectiveAudiences()) || !hasScopes(c.Scope, s.RequiredScopes) {
+		return beesuh.Principal{}, c, beesuh.ErrUnauthenticated
 	}
 	// Introspection hints and Bearer usage do not prove access-token type.
 	// UserInfo must validate an access token, never a refresh token.
 	if s.UserInfoURL == "" {
 		return beesuh.Principal{}, c, beesuh.ErrUnauthenticated
 	}
-	if s.UserInfoURL != "" {
-		if !hasScopes(c.Scope, []string{"openid"}) {
-			return beesuh.Principal{}, c, beesuh.ErrUnauthenticated
-		}
-		var info struct {
-			Subject string `json:"sub"`
-		}
-		if e := s.oauth(ctx, s.UserInfoURL, nil, token, &info); e != nil {
-			return beesuh.Principal{}, c, e
-		}
-		if info.Subject != c.Subject {
-			return beesuh.Principal{}, c, beesuh.ErrUnauthenticated
-		}
+	if !hasScopes(c.Scope, []string{"openid"}) {
+		return beesuh.Principal{}, c, beesuh.ErrUnauthenticated
+	}
+	var info struct {
+		Subject string `json:"sub"`
+	}
+	if e := s.oauth(ctx, s.UserInfoURL, nil, token, &info); e != nil {
+		return beesuh.Principal{}, c, e
+	}
+	if info.Subject != c.Subject {
+		return beesuh.Principal{}, c, beesuh.ErrUnauthenticated
 	}
 	id := serviceUserID(s.Issuer, c.Subject)
 	return beesuh.Principal{UserID: id, WorkspaceID: id}, c, nil
 }
+
+func (s *serviceConfig) verifyEventIngestM2MToken(ctx context.Context, token string) (serviceClaims, error) {
+	if s.EventIngest == nil {
+		return serviceClaims{}, beesuh.ErrForbidden
+	}
+	c, e := s.introspectRaw(ctx, token)
+	if e != nil {
+		return c, e
+	}
+	if !s.isM2MClaims(c) {
+		return c, beesuh.ErrUnauthenticated
+	}
+	return c, nil
+}
+
 func (s *serviceConfig) authorize(ctx context.Context, p beesuh.Principal) error {
 	token, _ := ctx.Value(serviceAccessKey{}).(string)
+	if mode, _ := ctx.Value(serviceAuthModeKey{}).(string); mode == serviceAuthModeM2MEventIngest {
+		c, e := s.verifyEventIngestM2MToken(ctx, token)
+		if e != nil {
+			return e
+		}
+		if p.OrganizationID != "" || serviceM2MUserID(s.Issuer, c.ClientID) != p.UserID || !validServiceText(p.WorkspaceID) {
+			return beesuh.ErrForbidden
+		}
+		return nil
+	}
 	verified, _, e := s.verifyHuman(ctx, token)
 	if e != nil {
 		return e
@@ -297,9 +489,44 @@ func (s *serviceConfig) authorize(ctx context.Context, p beesuh.Principal) error
 	}
 	return nil
 }
+
 func (s *serviceConfig) prepareAsync(ctx context.Context, p beesuh.Principal) (context.Context, error) {
 	if s.DelegatedAuthURL == "" {
 		return nil, auth.ErrUnavailable
+	}
+	if strings.HasPrefix(p.UserID, "m2m_") {
+		if s.EventIngest == nil || p.OrganizationID != "" || !validServiceText(p.WorkspaceID) {
+			return nil, beesuh.ErrForbidden
+		}
+		form := url.Values{
+			"grant_type":   {"urn:ietf:params:oauth:grant-type:delegated-agent"},
+			"user_id":      {p.UserID},
+			"workspace_id": {p.WorkspaceID},
+			"audience":     {s.eventIngestAudiences()[0]},
+			"scope":        {strings.Join(s.EventIngest.RequiredScopes, " ")},
+		}
+		if p.AgentInstanceID != "" {
+			form.Set("agent_instance_id", p.AgentInstanceID)
+		}
+		var resp struct {
+			AccessToken string `json:"access_token"`
+			TokenType   string `json:"token_type"`
+		}
+		if err := s.oauth(ctx, s.DelegatedAuthURL, form, "", &resp); err != nil {
+			return nil, err
+		}
+		if !validBearer(resp.AccessToken) || (resp.TokenType != "" && !strings.EqualFold(resp.TokenType, "Bearer")) {
+			return nil, beesuh.ErrUnauthenticated
+		}
+		c, err := s.verifyEventIngestM2MToken(ctx, resp.AccessToken)
+		if err != nil {
+			return nil, err
+		}
+		if serviceM2MUserID(s.Issuer, c.ClientID) != p.UserID {
+			return nil, beesuh.ErrForbidden
+		}
+		out := context.WithValue(ctx, serviceAccessKey{}, resp.AccessToken)
+		return context.WithValue(out, serviceAuthModeKey{}, serviceAuthModeM2MEventIngest), nil
 	}
 	// Standalone OIDC service mode verifies personal principals only.
 	if p.OrganizationID != "" || p.AgentInstanceID != "" {
@@ -309,7 +536,7 @@ func (s *serviceConfig) prepareAsync(ctx context.Context, p beesuh.Principal) (c
 		"grant_type":   {"urn:ietf:params:oauth:grant-type:delegated-agent"},
 		"user_id":      {p.UserID},
 		"workspace_id": {p.WorkspaceID},
-		"audience":     {s.Audience},
+		"audience":     {s.effectiveAudiences()[0]},
 		"scope":        {strings.Join(s.RequiredScopes, " ")},
 	}
 	var resp struct {

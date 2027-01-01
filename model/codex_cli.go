@@ -31,7 +31,7 @@ func newCLI(cfg Config) (*Client, error) {
 	if cfg.CodexHome != "" && (!filepath.IsAbs(cfg.CodexHome) || invalidText(cfg.CodexHome)) {
 		return nil, errors.New("model: CodexHome must be an absolute path without newlines")
 	}
-	return &Client{kind: "codex-cli", command: command, codexHome: cfg.CodexHome, model: cfg.Model}, nil
+	return &Client{kind: "codex-cli", command: command, codexHome: cfg.CodexHome, model: cfg.Model, reasoningEffort: cfg.ReasoningEffort}, nil
 }
 
 // completeCLI uses Codex only as a model bridge.  Tool calls are returned to
@@ -58,7 +58,11 @@ func (c *Client) completeCLI(ctx context.Context, in Request) (Response, error) 
 		return Response{}, errors.New("model: encode Codex request failed")
 	}
 	args := []string{"exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--output-schema", schemaPath, "--output-last-message", outputPath, "--json", "-m", c.model,
-		"-c", "features.shell_tool=false", "-c", "features.unified_exec=false", "-c", "features.multi_agent=false", "-c", "features.apps=false", "-c", "features.plugins=false", "-c", "features.hooks=false", "-c", "features.browser_use=false", "-c", "features.computer_use=false", "-c", "features.image_generation=false", "-c", "features.browser_use_external=false", "-c", "features.in_app_browser=false", "-c", "features.in_app_chat=false", "-c", "features.in_app_local_automation=false", "-c", "features.remote_plugin=false", "-c", "features.skill_search=false", "-c", "features.skill_mcp_dependency_install=false", "-c", "features.code_mode_host=false", "-c", "features.view_image=false", "-c", "features.goals=false", "-c", "web_search='disabled'", "-c", "mcp_servers={}", "-c", "project_doc_max_bytes=0", "-"}
+		"-c", "features.shell_tool=false", "-c", "features.unified_exec=false", "-c", "features.multi_agent=false", "-c", "features.apps=false", "-c", "features.plugins=false", "-c", "features.hooks=false", "-c", "features.browser_use=false", "-c", "features.computer_use=false", "-c", "features.image_generation=false", "-c", "features.browser_use_external=false", "-c", "features.in_app_browser=false", "-c", "features.in_app_chat=false", "-c", "features.in_app_local_automation=false", "-c", "features.remote_plugin=false", "-c", "features.skill_search=false", "-c", "features.skill_mcp_dependency_install=false", "-c", "features.code_mode_host=false", "-c", "features.view_image=false", "-c", "features.goals=false", "-c", "web_search='disabled'", "-c", "mcp_servers={}", "-c", "project_doc_max_bytes=0"}
+	if c.reasoningEffort != "" {
+		args = append(args, "-c", "model_reasoning_effort='"+c.reasoningEffort+"'")
+	}
+	args = append(args, "-")
 	cmd := cliCommand(ctx, c.command, args, c.codexHome)
 	cmd.Dir = work
 	cmd.Stdin = strings.NewReader(prompt)
@@ -184,7 +188,13 @@ func readSmallFile(name string) ([]byte, error) {
 }
 
 func codexEnv(codexHome string) []string {
-	keys := map[string]bool{"PATH": true, "HOME": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true, "CODEX_HOME": codexHome == ""}
+	keys := map[string]bool{
+		"PATH": true, "HOME": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+		"CODEX_HOME":    codexHome == "",
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+		"HTTPS_PROXY": true, "HTTP_PROXY": true, "NO_PROXY": true,
+		"https_proxy": true, "http_proxy": true, "no_proxy": true,
+	}
 	env := make([]string, 0, len(keys)+1)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")

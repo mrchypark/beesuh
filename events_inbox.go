@@ -46,8 +46,10 @@ type EventSourceRef struct {
 
 // EventCausation links an event to its upstream emitter or parent event.
 type EventCausation struct {
-	Source  string `json:"source,omitempty"`
-	EventID string `json:"event_id,omitempty"`
+	Source    string `json:"source,omitempty"`
+	EventID   string `json:"event_id,omitempty"`
+	AttemptID string `json:"attempt_id,omitempty"`
+	Depth     int    `json:"depth,omitempty"`
 }
 
 // AgentEvent is an inbound domain, chat, or approval event delivered to
@@ -110,6 +112,15 @@ func (r *Runtime) IngestEvent(ctx context.Context, evt AgentEvent) (EventResult,
 	if len(evt.EventType) > 128 || len(evt.EventKey) > 256 || len(evt.TargetKey) > 256 || len(evt.AgentID) > 64 || len(evt.Digest) > 128 || len(evt.CreatedAt) > 64 || strings.ContainsAny(evt.EventType+evt.EventKey+evt.TargetKey+evt.AgentID+evt.Digest+evt.CreatedAt, "\x00") {
 		return EventResult{}, ErrInvalidInput
 	}
+	chainDepth := 0
+	if evt.Causation != nil {
+		if len(evt.Causation.Source) > 128 || len(evt.Causation.EventID) > 256 || len(evt.Causation.AttemptID) > 128 ||
+			strings.ContainsAny(evt.Causation.Source+evt.Causation.EventID+evt.Causation.AttemptID, "\x00") ||
+			evt.Causation.Depth < 0 || evt.Causation.Depth > maxAllowedTimerChainDepth {
+			return EventResult{}, ErrInvalidInput
+		}
+		chainDepth = evt.Causation.Depth
+	}
 	// Derive cancel key from EventKey, falling back to EventType+TargetKey for
 	// signal-only events when EventKey is omitted.
 	cancelKey := evt.EventKey
@@ -137,6 +148,16 @@ func (r *Runtime) IngestEvent(ctx context.Context, evt AgentEvent) (EventResult,
 	if evt.CancelOnly {
 		if cancelKey == "" {
 			return EventResult{}, errors.Join(ErrInvalidInput, errors.New("beesuh: cancel_only event requires event_key"))
+		}
+		if r.opts.RequireIdentity {
+			if r.opts.PrepareAsync == nil {
+				return EventResult{}, auth.ErrUnavailable
+			}
+			_, cleanup, err := r.prepareAsyncContext(WithPrincipal(context.Background(), principal), principal)
+			cleanup()
+			if err != nil {
+				return EventResult{}, err
+			}
 		}
 		if err := r.mutate(ctx, []rhiza.SQLStatement{{
 			SQL:  `UPDATE agent_timers SET state='cancelled', updated_at=? WHERE workspace=? AND state='pending' AND cancel_on_event_key=?`,
@@ -191,6 +212,7 @@ func (r *Runtime) IngestEvent(ctx context.Context, evt AgentEvent) (EventResult,
 		ModelTier:        evt.ModelTier,
 		AgentID:          evt.AgentID,
 		TargetKey:        evt.TargetKey,
+		ChainDepth:       chainDepth,
 		ConnectionID:     evt.ConnectionID,
 		ToolConnectionID: evt.ToolConnectionID,
 		Prompt:           prompt,

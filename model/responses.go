@@ -41,6 +41,9 @@ func (c *Client) completeResponses(ctx context.Context, in Request) (Response, e
 	if in.MaxTokens != 0 {
 		body["max_output_tokens"] = in.MaxTokens
 	}
+	if c.reasoningEffort != "" {
+		body["reasoning"] = map[string]any{"effort": c.reasoningEffort}
+	}
 	var wire responsesWire
 	if err := c.postJSON(ctx, "responses", in.SessionID, body, &wire, nil); err != nil {
 		return Response{}, err

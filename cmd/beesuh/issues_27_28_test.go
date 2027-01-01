@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,10 +12,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/mrchypark/beesuh"
 	"github.com/mrchypark/beesuh/chatroom"
+	"github.com/mrchypark/beesuh/httpapi"
 	"github.com/mrchypark/beesuh/model"
 	"github.com/mrchypark/beesuh/toolgateway"
 )
@@ -408,5 +411,239 @@ func TestChatroomHTTPAdapterTurnsSinkAndBodyLoader(t *testing.T) {
 	h.ServeHTTP(rec, closeReq)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("room closed = %d, want 204", rec.Code)
+	}
+}
+
+func TestServiceCredentialResolverCodexOAuth(t *testing.T) {
+	calls := 0
+	var seenRefreshReason string
+	resolver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body struct {
+			RefreshReason string `json:"refresh_reason"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenRefreshReason = body.RefreshReason
+		w.Header().Set("Content-Type", "application/json")
+		tok := "access-v1"
+		if calls > 1 {
+			tok = "access-v2"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"auth_kind":          "codex_oauth",
+			"codex_access_token": tok,
+			"account_id":         "acct-42",
+			"plan_type":          "pro",
+		})
+	}))
+	defer resolver.Close()
+
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "secret")
+	_ = os.WriteFile(secretPath, []byte("secret-xyz\n"), 0o600)
+	cfgPath := filepath.Join(dir, "service.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"issuer":                  resolver.URL,
+		"introspection_url":       resolver.URL + "/introspect",
+		"userinfo_url":            resolver.URL + "/userinfo",
+		"credential_resolver_url": resolver.URL + "/resolve",
+		"client_id":               "beesuh-client",
+		"client_secret_file":      secretPath,
+		"audience":                "beesuh-api",
+		"required_scopes":         []string{"openid"},
+	})
+	_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+
+	svc, err := loadService(cfgPath)
+	if err != nil {
+		t.Fatalf("loadService: %v", err)
+	}
+	cred, err := svc.resolveCredential(context.Background(), beesuh.Connection{
+		ID: "conn-1", UserID: "u1", WorkspaceID: "ws1", Kind: "provider", TargetID: "codex", CredentialRef: "ref-1",
+	})
+	if err != nil || cred.CodexAuth == nil || cred.HTTPClient != nil || cred.AccountID != "acct-42" {
+		t.Fatalf("resolveCredential = (%+v, %v)", cred, err)
+	}
+	t1, err := cred.CodexAuth(context.Background(), model.CodexAuthRequest{Reason: "initial", PreviousAccountID: "acct-42"})
+	if err != nil || t1.AccessToken != "access-v1" || t1.PlanType != "pro" || calls != 1 {
+		t.Fatalf("initial CodexAuth = (%+v, %v, calls=%d)", t1, err, calls)
+	}
+	t2, err := cred.CodexAuth(context.Background(), model.CodexAuthRequest{Reason: "unauthorized", PreviousAccountID: "acct-42"})
+	if err != nil || t2.AccessToken != "access-v2" || seenRefreshReason != "unauthorized" || calls != 2 {
+		t.Fatalf("refresh CodexAuth = (%+v, %v, reason=%q, calls=%d)", t2, err, seenRefreshReason, calls)
+	}
+}
+
+func TestServiceMultipleAudiencesAndM2MEventIngest(t *testing.T) {
+	var userInfoHits int
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/introspect":
+			_ = r.ParseForm()
+			tok := r.FormValue("token")
+			exp := time.Now().Add(time.Hour).Unix()
+			switch tok {
+			case "web-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active": true, "sub": "alice", "aud": "https://gw.example",
+					"scope": "openid profile", "exp": exp, "token_type": "Bearer",
+				})
+			case "mcp-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active": true, "sub": "alice", "aud": []string{"https://gw.example/mcp"},
+					"scope": "openid profile", "exp": exp, "token_type": "Bearer",
+				})
+			case "bad-aud-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active": true, "sub": "alice", "aud": "https://other.example",
+					"scope": "openid profile", "exp": exp, "token_type": "Bearer",
+				})
+			case "m2m-router-token", "m2m-delegated-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active": true, "client_id": "event-router", "aud": "https://gw.example",
+					"scope": "beesuh.events.ingest", "exp": exp, "token_type": "Bearer",
+				})
+			case "m2m-unlisted-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active": true, "client_id": "rogue-client", "aud": "https://gw.example",
+					"scope": "beesuh.events.ingest", "exp": exp, "token_type": "Bearer",
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"active": false})
+			}
+		case "/userinfo":
+			userInfoHits++
+			_ = json.NewEncoder(w).Encode(map[string]any{"sub": "alice"})
+		case "/delegated":
+			_ = r.ParseForm()
+			if strings.HasPrefix(r.FormValue("user_id"), "m2m_") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "m2m-delegated-token", "token_type": "Bearer"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "web-token", "token_type": "Bearer"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oauthSrv.Close()
+
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "secret")
+	_ = os.WriteFile(secretPath, []byte("secret-123\n"), 0o600)
+	cfgPath := filepath.Join(dir, "service.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"issuer":             oauthSrv.URL,
+		"introspection_url":  oauthSrv.URL + "/introspect",
+		"userinfo_url":       oauthSrv.URL + "/userinfo",
+		"delegated_auth_url": oauthSrv.URL + "/delegated",
+		"client_id":          "beesuh-client",
+		"client_secret_file": secretPath,
+		"audiences":          []string{"https://gw.example", "https://gw.example/mcp"},
+		"required_scopes":    []string{"openid"},
+		"event_ingest": map[string]any{
+			"allowed_client_ids": []string{"event-router"},
+			"required_scopes":    []string{"beesuh.events.ingest"},
+		},
+	})
+	_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+
+	svc, err := loadService(cfgPath)
+	if err != nil {
+		t.Fatalf("loadService: %v", err)
+	}
+
+	// #29: Both web and MCP audiences succeed; unknown audience fails.
+	for _, tok := range []string{"web-token", "mcp-token"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/connections", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		p, err := svc.authenticate(req)
+		if err != nil || p.UserID == "" {
+			t.Fatalf("authenticate(%s) = (%+v, %v)", tok, p, err)
+		}
+	}
+	badReq := httptest.NewRequest(http.MethodGet, "/v1/connections", nil)
+	badReq.Header.Set("Authorization", "Bearer bad-aud-token")
+	if _, err := svc.authenticate(badReq); !errors.Is(err, beesuh.ErrUnauthenticated) {
+		t.Fatalf("bad audience err = %v, want ErrUnauthenticated", err)
+	}
+
+	// #33: M2M token is rejected on interactive endpoints, accepted on POST /v1/events.
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat", strings.NewReader(`{}`))
+	chatReq.Header.Set("Authorization", "Bearer m2m-router-token")
+	if _, err := svc.authenticate(chatReq); !errors.Is(err, beesuh.ErrUnauthenticated) {
+		t.Fatalf("M2M on /v1/chat err = %v, want ErrUnauthenticated", err)
+	}
+
+	unlistedReq := httptest.NewRequest(http.MethodPost, "/v1/events", strings.NewReader(`{"workspace_id":"ws_123","event_id":"e1"}`))
+	unlistedReq.Header.Set("Authorization", "Bearer m2m-unlisted-token")
+	if _, err := svc.authenticate(unlistedReq); !errors.Is(err, beesuh.ErrUnauthenticated) {
+		t.Fatalf("unlisted M2M on /v1/events err = %v, want ErrUnauthenticated", err)
+	}
+
+	// End-to-end POST /v1/events through httpapi.NewAuthenticated with M2M token + causation attempt_id/depth.
+	rt, err := beesuh.Open(context.Background(), beesuh.Options{
+		DataDir:       filepath.Join(dir, "data"),
+		BackendID:     "m2m-test",
+		MaxConcurrent: 2,
+		Native: &beesuh.NativeOptions{
+			Providers:       map[string]model.Config{"default": {BaseURL: oauthSrv.URL + "/v1", Model: "m"}},
+			DefaultProvider: "default",
+			AgentProfiles: map[string]beesuh.AgentProfile{
+				"doc-watcher": {AgentID: "doc-watcher"},
+			},
+		},
+		RequireIdentity: true,
+		Authorize:       svc.authorize,
+		PrepareAsync:    svc.prepareAsync,
+		ResolveCredential: func(context.Context, beesuh.Connection) (beesuh.Credential, error) {
+			return beesuh.Credential{HTTPClient: oauthSrv.Client(), AccountID: "acct-default"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("beesuh.Open: %v", err)
+	}
+	defer rt.Close()
+
+	h, err := httpapi.NewAuthenticated(rt, svc.authenticate)
+	if err != nil {
+		t.Fatalf("httpapi.NewAuthenticated: %v", err)
+	}
+	m2mPrincipal := beesuh.Principal{
+		UserID:          serviceM2MUserID(oauthSrv.URL, "event-router"),
+		WorkspaceID:     "ws_123",
+		AgentInstanceID: "doc-watcher",
+	}
+	m2mCtx := beesuh.WithPrincipal(context.WithValue(context.WithValue(context.Background(), serviceAccessKey{}, "m2m-router-token"), serviceAuthModeKey{}, serviceAuthModeM2MEventIngest), m2mPrincipal)
+	if err := rt.RegisterConnection(m2mCtx, beesuh.Connection{
+		ID:            "conn-default",
+		UserID:        m2mPrincipal.UserID,
+		WorkspaceID:   "ws_123",
+		Kind:          "provider",
+		TargetID:      "default",
+		CredentialRef: "ref-default",
+		State:         "ready",
+	}); err != nil {
+		t.Fatalf("RegisterConnection: %v", err)
+	}
+	beforeUI := userInfoHits
+	evtBody := `{
+		"workspace_id":"ws_123",
+		"event_id":"evt-m2m-1",
+		"event_type":"doc.updated",
+		"agent_id":"doc-watcher",
+		"target_key":"doc:42",
+		"connection_id":"conn-default",
+		"causation":{"source":"operable-events","event_id":"parent-1","attempt_id":"att-1","depth":1}
+	}`
+	evtReq := httptest.NewRequest(http.MethodPost, "/v1/events", strings.NewReader(evtBody))
+	evtReq.Header.Set("Authorization", "Bearer m2m-router-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, evtReq)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("M2M POST /v1/events = %d (%s), want 202", rec.Code, rec.Body.String())
+	}
+	if userInfoHits != beforeUI {
+		t.Fatalf("expected 0 UserInfo hits for M2M event ingest, got %d", userInfoHits-beforeUI)
 	}
 }

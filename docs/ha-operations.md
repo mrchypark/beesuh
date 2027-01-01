@@ -2,7 +2,7 @@
 
 ## 관리형 실행 모드
 
-[배포 예제](../deploy/kubernetes/rhiza/)는 Go SDK v0.56.3과 별도 릴리스인 Operator·초기화 이미지 v0.1.6을 사용합니다.
+[배포 예제](../deploy/kubernetes/rhiza/)는 Go SDK v0.57.0과 별도 릴리스인 Operator·초기화 이미지 v0.1.8을 사용합니다.
 오브젝트 스토리지는 빌드할 때 해당 공급자 태그(`s3`, `gcs`, `azure`)를 지정해야 합니다. S3 예제는 `go build -tags s3 ./cmd/beesuh` 또는 Docker 빌드 인자 `--build-arg RHIZA_OBJSTORE_TAGS=s3`를 사용하세요.
 
 Rhiza Operator가 주입한 환경에서는 모든 Pod가 같은 클러스터의 voter로
@@ -28,7 +28,7 @@ native 런타임에서 별도로 관리합니다.
   사용할 수 없습니다. 두 모드 모두 대화 요청에 `Prefer: respond-async`를
   지정할 수 있습니다.
 
-## Rhiza v0.56.3: Embedded writer와 복구 경계
+## Rhiza v0.57.0: Embedded writer와 복구 경계
 
 관리형 예제는 `automaticRecovery: "OFF"`이며 가드 복구를 구성하지 않습니다. 가드 복구를 별도로 구성할 때만 프로필 최상위에 `WriterImage`·`Service`·`Policy`를 함께 지정합니다. 기존 `GuardOnly` 필드는 사용하지 마세요.
 아래 인계는 **기존 클러스터의 SQL 이력이 이어질 때만** 적용합니다.

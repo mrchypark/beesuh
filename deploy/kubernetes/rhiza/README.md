@@ -9,15 +9,18 @@ one Pod. The [Kiri worker test](../../../docs/kiri-beesuh-worker-2026-12-15.md)
 used a single container with Lightpanda; the base worker sample omits CDP.
 For browser tools, see the [single-container build and overlay](browser-worker/).
 
-Use the [v0.56.3 Go SDK](https://github.com/mrchypark/rhiza/releases/tag/v0.56.3) with the independently published
-[Operator v0.1.6](https://github.com/mrchypark/rhiza/releases/tag/operator/v0.1.6).
+Use the [v0.57.0 Go SDK](https://github.com/mrchypark/rhiza/releases/tag/v0.57.0) with the independently published
+[Operator v0.1.8](https://github.com/mrchypark/rhiza/releases/tag/operator/v0.1.8).
 Use Helm, yq v4, jq and kubectl for the read-only CRD check. It pulls the
-OCI chart by digest, not the older 0.1.5 chart in the SDK. The chart ships
+OCI chart by digest, independently of the SDK source tree. The chart ships
 one CRD, `rhizaclusters.rhiza.mrchypark.dev` (v1alpha2).
+Compared with chart 0.1.6, the CRD adds `status.authority.guardRollout` and
+`status.authority.guardRolloutPending`. An Established 0.1.6 CRD will fail
+the check. Ask the CRD owner to update it before deploying the new controller.
 
-- Chart: `oci://ghcr.io/mrchypark/charts/rhiza-operator@sha256:fb7ccc834312697110618fe668c01f4e1154700613d3dac4e068eb67a35d5b89` (0.1.6).
-- Controller and `InitImage`: `ghcr.io/mrchypark/rhiza-operator@sha256:b93de7906233cc292c6cb666f1f732a3b0a762bd39c0a272c80319a4f97eb836`. Set Helm `image.tag` to `v0.1.6@sha256:b93de7906233cc292c6cb666f1f732a3b0a762bd39c0a272c80319a4f97eb836` to pin the default controller tag to the same index.
-- Linux manifests: amd64 `sha256:e0ae580aa2f3f5f0dec5c117038ef5ab734a7a5be88acdcdde92bddcfd32d21b`, arm64 `sha256:774a47bcc22c11d66d147a18d9b9c285c2ff4348b32ae2efcf19f79594ffccf4`.
+- Chart: `oci://ghcr.io/mrchypark/charts/rhiza-operator@sha256:6bb20fafde0f0ec8ddb17b0843eda6d64c786df6bf4c409378592a958d30cff2` (0.1.8).
+- Controller and `InitImage`: `ghcr.io/mrchypark/rhiza-operator@sha256:0925789631914b6eb31e2230c8fc27026bf34d0bdf28edaa0385de3811c687db`. Set Helm `image.tag` to `v0.1.8@sha256:0925789631914b6eb31e2230c8fc27026bf34d0bdf28edaa0385de3811c687db` to pin the default controller tag to the same index.
+- Linux manifests: amd64 `sha256:9e5da225650eb8efbd7a89b7290624073d67217aa6d20991ac686ff06ddfa068`, arm64 `sha256:a5f56feeb4ffb7b2fe9fde9625d47b7c9de4d1a12ce721e315f20466a94fb287`.
 
 The [cluster](cluster.yaml)
 runs three embedded voters, not three independent chat workers. Follow the
@@ -59,7 +62,7 @@ linearizable reads across Pods. Do not expose the operator token to tenants.
 CR deletion does not guarantee workload preservation; clean up the dedicated
 namespace, test-only cluster bindings and disposable storage separately.
 
-## Optional Rhiza v0.56.3 settings
+## Optional Rhiza v0.57.0 settings
 
 - **`TmpSizeLimitMiB`**: Explicitly caps the `/tmp` `emptyDir` volume (default `256`, max `8192` MiB) to prevent ephemeral-storage evictions during large checkpoints or worker runs.
 - **`objstore_archive_inline` (`inline-s2-v1`)**: New clusters only (requires `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` / `objstore_archive_compression: true`). Reduces S3 object count and transfer size, but older leaders cannot read inline archives. Do not enable on existing clusters.

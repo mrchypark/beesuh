@@ -4,7 +4,7 @@ Beesuh is an independent Go runtime. Native CLI and `/v1/chat` call the configur
 model provider directly, preserving conversations and runs in Rhiza. Optional
 memory and static skills run locally. Tests use
 local HTTP fixtures and disposable Rhiza directories; no sibling application
-packages, databases, or deployment are imported. The module pins Rhiza v0.56.3
+packages, databases, or deployment are imported. The module pins Rhiza v0.57.0
 (see [historical v0.40.0 assessment](rhiza-0.40.0-assessment.md) for earlier recovery notes).
 Optional untracked `go.work` files can select
 the user-requested local Rhiza checkout during development.

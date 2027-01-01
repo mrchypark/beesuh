@@ -45,7 +45,7 @@ go run ./cmd/beesuh \
 
 ### 기존 Rhiza 데이터의 업그레이드
 
-현재 [go.mod](go.mod)는 Rhiza v0.56.3을 사용합니다. CI의 `TestSingleNodeDurableRecovery`는
+현재 [go.mod](go.mod)는 Rhiza v0.57.0을 사용합니다. CI의 `TestSingleNodeDurableRecovery`는
 프로세스를 SIGKILL로 종료한 뒤 **같은 버전**으로 데이터 디렉터리를 다시 엽니다.
 실행 결과와 저널이 보존되고 재요청 시 모델을 다시 호출하지 않으며 새 요청이 복구된 대화 기록을 사용하는지 확인합니다.
 이 검사는 버전 간 업그레이드를 보장하지 않습니다. [v0.40.0 통합 평가](docs/rhiza-0.40.0-assessment.md)는 과거 검증 기록입니다.

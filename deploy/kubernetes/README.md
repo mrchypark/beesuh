@@ -9,10 +9,10 @@ voter in process. Do not apply this directory's Local StatefulSet or add a
 database sidecar. Three Ready Pods do not by themselves prove quorum or
 application failover. Check voter membership and cross-Pod linearizable reads.
 
-### Rhiza v0.56.3 deployment checks
+### Rhiza v0.57.0 deployment checks
 
-Check the Beesuh binary for Go SDK v0.56.3. The independently released
-[Operator and init image](rhiza/) use v0.1.6 (OCI chart 0.1.6).
+Check the Beesuh binary for Go SDK v0.57.0. The independently released
+[Operator and init image](rhiza/) use v0.1.8 (OCI chart 0.1.8).
 Verify the installed CRDs and RBAC with the administrator and confirm that
 only one Operator watches the target namespace. Do not modify shared CRDs
 or another application's watcher. Use a dedicated namespace, private runtime
@@ -27,7 +27,7 @@ See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 
 ### Guarded recovery
 
-For a separate disposable [guarded recovery drill](https://github.com/mrchypark/rhiza/blob/v0.56.3/docs/guarded-before-ack-recovery.md),
+For a separate disposable [guarded recovery drill](https://github.com/mrchypark/rhiza/blob/v0.57.0/docs/guarded-before-ack-recovery.md),
 use an immutable profile Secret with top-level `WriterImage` (Beesuh digest),
 `Service` and `Policy`, a digest-pinned init image, dedicated RBAC and a stable
 Service targeting the readiness and authenticated `/recovery/probe` port.
@@ -114,7 +114,7 @@ the PVC profile below can be converted to managed mode by scaling replicas.
 
 ## Local single-node profile
 
-Current source uses Rhiza v0.56.3; the v0.30.3 and image-validation details below
+Current source uses Rhiza v0.57.0; the v0.30.3 and image-validation details below
 are historical and do not establish the current source or image's Kubernetes
 runtime, PVC recovery, or upgrade behavior. See the [prior v0.40.0 assessment](../../docs/rhiza-0.40.0-assessment.md).
 

@@ -27,11 +27,11 @@ func serveManagedMultiWorker(ctx context.Context, address string, tokenFile stri
 	var token []byte
 	if cfg.service != nil {
 		if tokenFile != "" {
-			return errors.New("-managed-token-file cannot be combined with -service-config in -managed-multi-worker mode")
+			return errors.New("-managed-token-file cannot be combined with -service-config in Active-Active -managed-worker mode")
 		}
 	} else {
 		if tokenFile == "" {
-			return errors.New("-managed-multi-worker requires -service-config or -managed-token-file")
+			return errors.New("-managed-worker requires -service-config or -managed-token-file")
 		}
 		token, err = readManagedToken(tokenFile)
 		if err != nil {
@@ -86,18 +86,18 @@ func serveManagedMultiWorker(ctx context.Context, address string, tokenFile stri
 		return err
 	}
 
-	var apiHandler http.Handler = api
-	if cfg.peerAffinity.enabled() {
-		relayTimeout := cfg.writeTimeout
-		if relayTimeout <= 0 {
-			relayTimeout = 5*time.Minute + 2*httpapi.WriteBudget
-		}
-		relay, relayErr := startPeerAffinityRelay(lifetime, *cfg.peerAffinity, address, relayTimeout)
-		if relayErr != nil {
-			return relayErr
-		}
-		apiHandler = gatePeerAffinityAuth(relay.Wrap(stripPeerHopHeader(api)), token)
+	if !cfg.peerAffinity.enabled() {
+		return errors.New("-managed-worker requires -peer-affinity-dns and -peer-affinity-secret-file")
 	}
+	relayTimeout := cfg.writeTimeout
+	if relayTimeout <= 0 {
+		relayTimeout = 5*time.Minute + 2*httpapi.WriteBudget
+	}
+	relay, relayErr := startPeerAffinityRelay(lifetime, *cfg.peerAffinity, address, relayTimeout)
+	if relayErr != nil {
+		return relayErr
+	}
+	apiHandler := gatePeerAffinityAuth(relay.Wrap(stripPeerHopHeader(api)), token)
 
 	probes := passiveHandler(managedHost.Host())
 	mux := http.NewServeMux()

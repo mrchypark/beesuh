@@ -1,6 +1,8 @@
-# Fresh namespace and logical ID only. Replace image, model ID and URL.
-# Single Beesuh entrypoint; browser disabled. This is not the Kiri test harness.
-# Mount a CA bundle that trusts both the S3 and model endpoints.
+# Active-Active multi-worker Beesuh cluster on the Rhiza Operator (default for -managed-worker).
+# Every healthy replica serves /v1/* and runs background tasks concurrently on
+# independent (workspace, session_key, target_key) distributed leases, with
+# optional peercache session affinity via the headless beesuh-peers Service.
+# For legacy single-owner handoff mode, pass -managed-strict-owner.
 apiVersion: rhiza.mrchypark.dev/v1alpha2
 kind: RhizaCluster
 metadata:
@@ -17,38 +19,58 @@ spec:
   workload:
     podTemplate:
       spec:
+        # Optional: mount a static musl codex binary via initContainer + emptyDir
+        # so the beesuh container remains pure distroless/static.
         containers:
           - name: beesuh
-            image: registry.example.invalid/beesuh:replace-me
-            args: ["-listen", "0.0.0.0:8080", "-managed-worker", "-model-url", "https://model.example.invalid/v1", "-model", "replace-me", "-managed-token-file", "/private/token"]
+            image: ghcr.io/mrchypark/beesuh:v0.17.0-s3
+            args:
+              - "-listen"
+              - "0.0.0.0:8080"
+              - "-managed-worker"
+              - "-peer-affinity-dns"
+              - "beesuh-peers.beesuh-worker-example.svc.cluster.local"
+              - "-peer-affinity-secret-file"
+              - "/config/peer-hop-secret"
+              - "-service-config"
+              - "/config/service.json"
+              - "-providers"
+              - "/config/providers.json"
+              - "-token-budget-policy"
+              - "advisory"
+              - "-max-concurrent"
+              - "16"
             env:
               - {name: SSL_CERT_FILE, value: /ca/ca.pem}
-              - {name: GOMAXPROCS, value: "1"}
-              - {name: GOMEMLIMIT, value: 320MiB}
+              - {name: GOMEMLIMIT, value: 1536MiB}
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             resources:
-              requests: {cpu: 100m, memory: 128Mi}
-              limits: {cpu: 450m, memory: 448Mi, ephemeral-storage: 256Mi}
+              requests: {cpu: 500m, memory: 512Mi}
+              limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 512Mi}
             ports:
               - {name: http, containerPort: 8080, protocol: TCP}
               - {name: peer-quic, containerPort: 9000, protocol: UDP}
             readinessProbe:
-              httpGet: {path: /readyz/active, port: 8080}
+              httpGet: {path: /readyz, port: 8080}
               timeoutSeconds: 4
               periodSeconds: 5
             volumeMounts:
-              - {name: inbox, mountPath: /private, readOnly: true}
+              - {name: config, mountPath: /config, readOnly: true}
               - {name: trust, mountPath: /ca, readOnly: true}
         volumes:
-          - name: inbox
-            secret: {secretName: inbox}
+          - name: config
+            secret: {secretName: beesuh-service-config}
           - name: trust
             configMap: {name: s3-ca}
 ---
-# Traffic Service: routes /v1/* strictly to the single active owner Pod.
+# Single standard load-balanced Service: routes /v1/* across ALL healthy Pods.
 apiVersion: v1
 kind: Service
 metadata:
-  name: beesuh-active
+  name: beesuh
   namespace: beesuh-worker-example
 spec:
   selector:
@@ -56,16 +78,14 @@ spec:
   ports:
     - {name: http, port: 8080, targetPort: http}
 ---
-# Control Service: reaches all replicas (including standby Pods) for
-# /managed/owner, /managed/submit, /managed/activate, and /managed/drain.
+# Headless peer discovery Service for opt-in peercache session affinity.
 apiVersion: v1
 kind: Service
 metadata:
-  name: beesuh-control
+  name: beesuh-peers
   namespace: beesuh-worker-example
 spec:
   clusterIP: None
-  publishNotReadyAddresses: true
   selector:
     app.kubernetes.io/instance: beesuh
   ports:

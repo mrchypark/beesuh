@@ -60,10 +60,12 @@ func TestManagedStartup(t *testing.T) {
 		want string
 	}{
 		{"automatic inbox", []string{listen, "-managed-token-file=" + t.TempDir() + "/missing"}, "RHIZA_APP_MODE=managed " + identity, "cannot open operator token"},
-		{"worker model and browser", []string{listen, "-managed-worker", "-managed-token-file=" + t.TempDir() + "/missing", "-model=mock", "-model-url=http://localhost/v1", "-browser-cdp=ws://localhost", "-data-dir=" + t.TempDir()}, "RHIZA_APP_MODE=managed " + identity, "cannot open operator token"},
-		{"worker service needs registry", []string{listen, "-managed-worker", "-managed-token-file=missing", "-service=service.json"}, "RHIZA_APP_MODE=managed " + identity, "requires -listen and -providers"},
-		{"worker service forbids browser", []string{listen, "-managed-worker", "-managed-token-file=missing", "-service-config=service.json", "-providers=providers.json", "-browser-image=test"}, "RHIZA_APP_MODE=managed " + identity, "browser options require operator native mode"},
-		{"worker no direct storage", []string{listen, "-managed-worker", "-managed-token-file=missing", "-rhiza-env"}, "RHIZA_APP_MODE=managed " + identity, "cannot be combined"},
+		{"worker requires peer affinity dns", []string{listen, "-managed-worker", "-managed-token-file=missing", "-model=mock", "-model-url=http://localhost/v1"}, "RHIZA_APP_MODE=managed " + identity, "requires -peer-affinity-dns"},
+		{"worker requires peer affinity secret", []string{listen, "-managed-worker", "-peer-affinity-dns=beesuh-peers.ns.svc.cluster.local", "-managed-token-file=missing", "-model=mock", "-model-url=http://localhost/v1"}, "RHIZA_APP_MODE=managed " + identity, "requires -peer-affinity-secret-file"},
+		{"worker model and browser", []string{listen, "-managed-worker", "-peer-affinity-dns=beesuh-peers.ns.svc.cluster.local", "-peer-affinity-secret-file=secret", "-managed-token-file=" + t.TempDir() + "/missing", "-model=mock", "-model-url=http://localhost/v1", "-browser-cdp=ws://localhost", "-data-dir=" + t.TempDir()}, "RHIZA_APP_MODE=managed " + identity, "cannot open operator token"},
+		{"worker service needs registry", []string{listen, "-managed-worker", "-peer-affinity-dns=beesuh-peers.ns.svc.cluster.local", "-peer-affinity-secret-file=secret", "-managed-token-file=missing", "-service=service.json"}, "RHIZA_APP_MODE=managed " + identity, "requires -listen and -providers"},
+		{"worker service forbids browser", []string{listen, "-managed-worker", "-peer-affinity-dns=beesuh-peers.ns.svc.cluster.local", "-peer-affinity-secret-file=secret", "-managed-token-file=missing", "-service-config=service.json", "-providers=providers.json", "-browser-image=test"}, "RHIZA_APP_MODE=managed " + identity, "browser options require operator native mode"},
+		{"worker no direct storage", []string{listen, "-managed-worker", "-peer-affinity-dns=beesuh-peers.ns.svc.cluster.local", "-peer-affinity-secret-file=secret", "-managed-token-file=missing", "-rhiza-env"}, "RHIZA_APP_MODE=managed " + identity, "cannot be combined"},
 		{"direct PVC conflict", []string{listen, "-managed-token-file=missing"}, "RHIZA_APP_MODE=managed RHIZA_PVC_CONFIG=/pvc/config " + identity, "RHIZA_PVC_CONFIG conflicts"},
 		{"identity without mode", []string{listen}, identity, "requires -managed-token-file"},
 		{"no local fallback", []string{listen, "-storage-init"}, identity, "cannot be combined"},

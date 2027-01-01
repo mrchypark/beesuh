@@ -70,15 +70,15 @@ func run() (err error) {
 		tokenBudget              = flag.String("token-budget-policy", string(beesuh.TokenBudgetStrict), "native token budget policy: strict, advisory, or unlimited")
 		interactive              = flag.Bool("interactive", false, "read direct chat messages, one line at a time")
 		listen                   = flag.String("listen", "", "HTTP listen address; direct chat requires -service-config, -backend native and -providers")
-		managedWorker            = flag.Bool("managed-worker", false, "serve managed inbox and native chat. POST /managed/activate with owner and epoch after handoff. Before non-genesis handoff, POST /managed/drain on old worker or verify termination, reconcile inflight effects, then send X-Beesuh-Handoff: drained-and-reconciled on /managed/submit")
-		managedMultiWorker       = flag.Bool("managed-multi-worker", false, "serve Active-Active multi-worker peers on a managed Rhiza cluster using durable per-session and per-target leases (no single-owner handoff)")
-		workerLeaseTTL           = flag.Duration("worker-lease-ttl", 0, "distributed session/task lease TTL in -managed-multi-worker mode (default 30s)")
-		peerAffinityDNS          = flag.String("peer-affinity-dns", "", "optional headless Service DNS name for peercache session affinity in -managed-multi-worker mode")
+		managedWorker            = flag.Bool("managed-worker", false, "serve Active-Active multi-worker peers on a managed Rhiza cluster using durable per-session and per-target leases (default; add -managed-strict-owner for legacy single-owner handoff mode)")
+		managedStrictOwner       = flag.Bool("managed-strict-owner", false, "use legacy single-owner managed inbox + manual handoff/activate mode with -managed-worker (disables Active-Active multi-worker)")
+		workerLeaseTTL           = flag.Duration("worker-lease-ttl", 0, "distributed session/task lease TTL in Active-Active -managed-worker mode (default 30s)")
+		peerAffinityDNS          = flag.String("peer-affinity-dns", "", "headless Service DNS name for peercache session affinity (required in Active-Active -managed-worker mode)")
 		peerAffinitySelf         = flag.String("peer-affinity-self", "", "optional reachable URL for this peer (defaults to http://$POD_IP:<listen-port>)")
 		peerAffinityPort         = flag.Int("peer-affinity-port", 0, "optional peer HTTP port for DNS discovery (defaults to -listen port)")
-		peerAffinitySecretFile   = flag.String("peer-affinity-secret-file", "", "optional shared secret file (>=32 bytes) to authenticate X-Beesuh-Peer-Hop and prevent client spoofing")
+		peerAffinitySecretFile   = flag.String("peer-affinity-secret-file", "", "shared secret file (>=32 bytes) to authenticate X-Beesuh-Peer-Hop (required in Active-Active -managed-worker mode)")
 		peerAffinityInterval     = flag.Duration("peer-affinity-interval", 0, "optional DNS membership refresh interval for peer affinity (default 10s)")
-		managedWorkerReadyActive = flag.Bool("managed-worker-ready-requires-active", false, "return 503 on /readyz while a -managed-worker replica is inactive so traffic Services route /v1/* only to the active owner (use a publishNotReadyAddresses headless Service for /managed/* control)")
+		managedWorkerReadyActive = flag.Bool("managed-worker-ready-requires-active", false, "return 503 on /readyz while a -managed-strict-owner replica is inactive so traffic Services route /v1/* only to the active owner")
 		managedPassive           = flag.Bool("managed-passive", false, "run the operator-managed Rhiza host with probes only; business is disabled")
 		managedInbox             = flag.Bool("managed-inbox", false, "run fenced inbox admission without job execution (default with Rhiza managed identity)")
 		managedTokenFile         = flag.String("managed-token-file", "", "private bearer token for managed operator routes and, without service configuration, worker chat")
@@ -88,23 +88,25 @@ func run() (err error) {
 	)
 	flag.StringVar(serviceFile, "service", "", "managed worker OAuth2/OIDC service configuration file")
 	flag.Parse()
-	if *managedWorker && *managedMultiWorker {
-		return errors.New("-managed-worker and -managed-multi-worker are mutually exclusive")
+	activeMultiWorker := *managedWorker && !*managedStrictOwner
+	strictSingleOwner := *managedWorker && *managedStrictOwner
+	if *managedStrictOwner && !*managedWorker {
+		return errors.New("-managed-strict-owner requires -managed-worker")
 	}
-	if explicitFlag("worker-lease-ttl") && !*managedMultiWorker {
-		return errors.New("-worker-lease-ttl requires -managed-multi-worker")
+	if explicitFlag("worker-lease-ttl") && !activeMultiWorker {
+		return errors.New("-worker-lease-ttl requires Active-Active -managed-worker (cannot be combined with -managed-strict-owner)")
 	}
 	for _, pf := range []string{"peer-affinity-dns", "peer-affinity-self", "peer-affinity-port", "peer-affinity-secret-file", "peer-affinity-interval"} {
-		if explicitFlag(pf) && !*managedMultiWorker {
-			return fmt.Errorf("-%s requires -managed-multi-worker", pf)
+		if explicitFlag(pf) && !activeMultiWorker {
+			return fmt.Errorf("-%s requires Active-Active -managed-worker (cannot be combined with -managed-strict-owner)", pf)
 		}
 	}
-	if explicitFlag("peer-affinity-dns") && strings.TrimSpace(*peerAffinityDNS) == "" {
-		return errors.New("-peer-affinity-dns cannot be empty")
-	}
-	for _, pf := range []string{"peer-affinity-self", "peer-affinity-port", "peer-affinity-secret-file", "peer-affinity-interval"} {
-		if explicitFlag(pf) && strings.TrimSpace(*peerAffinityDNS) == "" {
-			return fmt.Errorf("-%s requires -peer-affinity-dns", pf)
+	if activeMultiWorker {
+		if strings.TrimSpace(*peerAffinityDNS) == "" {
+			return errors.New("-managed-worker requires -peer-affinity-dns (or use -managed-strict-owner for legacy single-owner mode)")
+		}
+		if strings.TrimSpace(*peerAffinitySecretFile) == "" {
+			return errors.New("-managed-worker requires -peer-affinity-secret-file")
 		}
 	}
 	if explicitFlag("peer-affinity-port") && (*peerAffinityPort <= 0 || *peerAffinityPort > 65535) {
@@ -113,14 +115,14 @@ func run() (err error) {
 	if explicitFlag("peer-affinity-interval") && *peerAffinityInterval <= 0 {
 		return errors.New("-peer-affinity-interval must be positive")
 	}
-	if explicitFlag("service") && ((!*managedWorker && !*managedMultiWorker) || explicitFlag("service-config")) {
-		return errors.New("-service requires -managed-worker or -managed-multi-worker and cannot be combined with -service-config")
+	if explicitFlag("service") && (!*managedWorker || explicitFlag("service-config")) {
+		return errors.New("-service requires -managed-worker and cannot be combined with -service-config")
 	}
-	if (*managedWorker || *managedMultiWorker) && (explicitFlag("service") || explicitFlag("service-config")) && strings.TrimSpace(*serviceFile) == "" {
+	if *managedWorker && (explicitFlag("service") || explicitFlag("service-config")) && strings.TrimSpace(*serviceFile) == "" {
 		return errors.New("managed service requires a configuration file")
 	}
-	if explicitFlag("managed-worker-ready-requires-active") && !*managedWorker {
-		return errors.New("-managed-worker-ready-requires-active requires -managed-worker")
+	if explicitFlag("managed-worker-ready-requires-active") && !strictSingleOwner {
+		return errors.New("-managed-worker-ready-requires-active requires -managed-worker -managed-strict-owner")
 	}
 	if strings.TrimSpace(*chatroomFile) != "" && strings.TrimSpace(*listen) == "" {
 		return errors.New("-chatroom-config requires -listen")
@@ -138,22 +140,22 @@ func run() (err error) {
 	if modeSet && mode != "managed" && (mode != "direct" || injected) {
 		return errors.New("beesuh: invalid or conflicting RHIZA_APP_MODE")
 	}
-	if *managedWorker {
+	if strictSingleOwner {
 		if *managedPassive || (explicitFlag("managed-inbox") && !*managedInbox) {
-			return errors.New("-managed-worker requires managed inbox, not passive mode")
+			return errors.New("-managed-worker -managed-strict-owner requires managed inbox, not passive mode")
 		}
 		*managedInbox = true
 	}
-	if *managedMultiWorker {
+	if activeMultiWorker {
 		if *managedPassive || explicitFlag("managed-inbox") {
-			return errors.New("-managed-multi-worker cannot be combined with -managed-passive or -managed-inbox")
+			return errors.New("-managed-worker cannot be combined with -managed-passive or -managed-inbox (use -managed-strict-owner for managed inbox)")
 		}
 		if flag.NArg() != 0 || strings.TrimSpace(*listen) == "" {
-			return errors.New("-managed-multi-worker requires -listen and no positional arguments")
+			return errors.New("-managed-worker requires -listen and no positional arguments")
 		}
 		var incompatible string
 		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "managed-multi-worker" || f.Name == "worker-lease-ttl" || f.Name == "managed-token-file" || f.Name == "listen" ||
+			if f.Name == "worker-lease-ttl" || f.Name == "managed-token-file" || f.Name == "listen" ||
 				f.Name == "peer-affinity-dns" || f.Name == "peer-affinity-self" || f.Name == "peer-affinity-port" || f.Name == "peer-affinity-secret-file" || f.Name == "peer-affinity-interval" ||
 				workerFlag(f.Name) {
 				return
@@ -163,17 +165,17 @@ func run() (err error) {
 			}
 		})
 		if incompatible != "" {
-			return fmt.Errorf("-managed-multi-worker cannot be combined with -%s", incompatible)
+			return fmt.Errorf("-managed-worker cannot be combined with -%s", incompatible)
 		}
 		config, configErr := managedruntime.AppConfigFromEnvironment()
 		if configErr != nil {
-			return fmt.Errorf("managed multi-worker requires a valid managed Rhiza environment: %w", configErr)
+			return fmt.Errorf("managed worker requires a valid managed Rhiza environment: %w", configErr)
 		}
 		if !injected || config != nil {
-			return errors.New("managed multi-worker requires a valid managed Rhiza environment")
+			return errors.New("managed worker requires a valid managed Rhiza environment")
 		}
 	}
-	if injected && !*managedPassive && !*managedInbox && !*managedMultiWorker {
+	if injected && !*managedPassive && !*managedInbox && !activeMultiWorker {
 		disabled := false
 		flag.Visit(func(f *flag.Flag) {
 			if f.Name == "managed-inbox" {
@@ -194,7 +196,7 @@ func run() (err error) {
 		}
 		var incompatible string
 		flag.Visit(func(f *flag.Flag) {
-			if *managedWorker && workerFlag(f.Name) {
+			if strictSingleOwner && (f.Name == "managed-strict-owner" || workerFlag(f.Name)) {
 				return
 			}
 			if f.Name != "managed-passive" && f.Name != "managed-inbox" && f.Name != "managed-token-file" && f.Name != "listen" && incompatible == "" {
@@ -223,11 +225,11 @@ func run() (err error) {
 			return serveManaged(ctx, *listen, *managedInbox, *managedTokenFile, nil)
 		}
 	}
-	if *managedTokenFile != "" && !*managedWorker && !*managedMultiWorker {
+	if *managedTokenFile != "" && !*managedWorker {
 		return errors.New("-managed-token-file requires -managed-inbox")
 	}
 	var storage *rhiza.Config
-	if modeSet && !*managedWorker && !*managedMultiWorker {
+	if modeSet && !*managedWorker {
 		storage, err = managedruntime.AppConfigFromEnvironment()
 		if err != nil {
 			return fmt.Errorf("invalid Rhiza direct environment: %w", err)
@@ -266,10 +268,10 @@ func run() (err error) {
 		defer stop()
 		return beesuh.InitStorageWithConfig(ctx, *dataDir, storage)
 	}
-	if *listen != "" && !*managedWorker && !*managedMultiWorker && (strings.TrimSpace(*serviceFile) == "" || strings.TrimSpace(*providersFile) == "") {
+	if *listen != "" && !*managedWorker && (strings.TrimSpace(*serviceFile) == "" || strings.TrimSpace(*providersFile) == "") {
 		return errors.New("-listen requires -service-config and -providers")
 	}
-	if (*browserImage != "" || *browserCDP != "") && ((*listen != "" && !*managedWorker && !*managedMultiWorker) || *serviceFile != "") {
+	if (*browserImage != "" || *browserCDP != "") && ((*listen != "" && !*managedWorker) || *serviceFile != "") {
 		return errors.New("browser options require operator native mode")
 	}
 	if *serviceFile != "" && (*listen == "" || *providersFile == "") {
@@ -351,19 +353,16 @@ func run() (err error) {
 	if write <= 0 {
 		write = *timeout + 2*httpapi.WriteBudget
 	}
-	if *managedMultiWorker {
+	if activeMultiWorker {
 		if *browserCDP != "" && !filepath.IsAbs(*dataDir) {
 			return errors.New("managed CDP requires an absolute persistent -data-dir")
 		}
-		var affinity *peerAffinityConfig
-		if strings.TrimSpace(*peerAffinityDNS) != "" {
-			affinity = &peerAffinityConfig{
-				DNSHost:    *peerAffinityDNS,
-				Port:       *peerAffinityPort,
-				SelfAddr:   *peerAffinitySelf,
-				SecretFile: *peerAffinitySecretFile,
-				Interval:   *peerAffinityInterval,
-			}
+		affinity := &peerAffinityConfig{
+			DNSHost:    *peerAffinityDNS,
+			Port:       *peerAffinityPort,
+			SelfAddr:   *peerAffinitySelf,
+			SecretFile: *peerAffinitySecretFile,
+			Interval:   *peerAffinityInterval,
 		}
 		return serveManagedMultiWorker(ctx, *listen, *managedTokenFile, &workerConfig{
 			options:      options,
@@ -373,7 +372,7 @@ func run() (err error) {
 			writeTimeout: write,
 		})
 	}
-	if *managedWorker {
+	if strictSingleOwner {
 		if *browserCDP != "" && !filepath.IsAbs(*dataDir) {
 			return errors.New("managed CDP requires an absolute persistent -data-dir")
 		}

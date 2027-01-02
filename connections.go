@@ -67,6 +67,9 @@ func (r *Runtime) RegisterConnection(ctx context.Context, c Connection) error {
 	if !r.opts.RequireIdentity || r.native == nil {
 		return errors.Join(ErrInvalidInput, errors.New("beesuh: connections require identity-enabled native runtime"))
 	}
+	if r.opts.ExternalConnections {
+		return errors.Join(ErrForbidden, errors.New("beesuh: connections are managed externally"))
+	}
 	if err := validateConnection(c); err != nil {
 		return errors.Join(ErrInvalidInput, err)
 	}
@@ -159,6 +162,9 @@ func (r *Runtime) Connections(ctx context.Context) ([]Connection, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.opts.ExternalConnections {
+		return []Connection{}, nil
+	}
 	rows, err := r.query(ctx, `SELECT c.id,c.user_id,c.workspace_id,c.kind,c.target_id,c.credential_ref,c.state,c.generation,COALESCE(v.state,''),c.organization_id FROM connections c LEFT JOIN connection_revocations v ON v.connection_id=c.id WHERE c.organization_id=? AND c.user_id=? AND c.workspace_id=? ORDER BY c.id`, p.OrganizationID, p.UserID, p.WorkspaceID)
 	if err != nil {
 		return nil, err
@@ -197,6 +203,14 @@ func (r *Runtime) SetConnectionState(ctx context.Context, id, state string) erro
 	if state != "ready" && state != "needs_login" && state != "revoked" {
 		r.life.RUnlock()
 		return errors.Join(ErrInvalidInput, errors.New("beesuh: invalid connection state"))
+	}
+	if r.opts.ExternalConnections {
+		_, err := r.requirePrincipal(ctx)
+		r.life.RUnlock()
+		if err != nil {
+			return err
+		}
+		return errors.Join(ErrForbidden, errors.New("beesuh: connections are managed externally"))
 	}
 	unlock, err := r.lockSession(ctx, "connection\x00"+id)
 	if err != nil {
@@ -341,7 +355,7 @@ func (r *Runtime) setRevocationState(ctx context.Context, c Connection, state st
 
 // checkConnection is used by execution paths while they already hold life.
 func (r *Runtime) checkConnection(ctx context.Context, id, kind, target string) error {
-	c, err := r.lookupConnection(ctx, id)
+	c, err := r.lookupTargetConnection(ctx, id, kind, target)
 	if err != nil {
 		return err
 	}
@@ -349,6 +363,54 @@ func (r *Runtime) checkConnection(ctx context.Context, id, kind, target string) 
 		return fmt.Errorf("%w: connection does not authorize this target", ErrForbidden)
 	}
 	return nil
+}
+
+func (r *Runtime) lookupTargetConnection(ctx context.Context, id, kind, target string) (Connection, error) {
+	if !r.opts.ExternalConnections {
+		return r.lookupConnection(ctx, id)
+	}
+	if !validConnectionText(id) {
+		return Connection{}, errors.Join(ErrInvalidInput, errors.New("beesuh: invalid connection ID"))
+	}
+	p, err := r.requirePrincipal(ctx)
+	if err != nil {
+		return Connection{}, err
+	}
+	switch kind {
+	case "provider":
+		if target == "" {
+			target = r.native.opts.DefaultProvider
+		}
+		if _, ok := r.native.opts.Providers[target]; !ok {
+			return Connection{}, ErrForbidden
+		}
+	case "tool_gateway":
+		if target == "" {
+			if _, ok := r.native.opts.ToolGateways[id]; ok {
+				target = id
+			} else if len(r.native.opts.ToolGateways) == 1 {
+				for gwID := range r.native.opts.ToolGateways {
+					target = gwID
+				}
+			}
+		}
+		if _, ok := r.native.opts.ToolGateways[target]; !ok {
+			return Connection{}, ErrForbidden
+		}
+	default:
+		return Connection{}, ErrForbidden
+	}
+	return Connection{
+		ID:             id,
+		OrganizationID: p.OrganizationID,
+		UserID:         p.UserID,
+		WorkspaceID:    p.WorkspaceID,
+		Kind:           kind,
+		TargetID:       target,
+		CredentialRef:  id,
+		State:          "ready",
+		Generation:     1,
+	}, nil
 }
 
 func (r *Runtime) lookupConnection(ctx context.Context, id string) (Connection, error) {

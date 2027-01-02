@@ -36,19 +36,36 @@ func (s *serviceConfig) readClientSecret() (string, error) {
 type resolvedCredentialPayload struct {
 	AuthKind         string `json:"auth_kind,omitempty"`
 	BearerToken      string `json:"bearer_token,omitempty"`
+	AccessToken      string `json:"access_token,omitempty"`
 	CodexAccessToken string `json:"codex_access_token,omitempty"`
 	AccountID        string `json:"account_id,omitempty"`
 	PlanType         string `json:"plan_type,omitempty"`
 	ToolEndpoint     string `json:"tool_endpoint,omitempty"`
 }
 
+func (s *serviceConfig) setOutboundServiceAuth(req *http.Request) error {
+	if s.ClientID != "" && s.ClientSecretFile != "" {
+		secret, err := s.readClientSecret()
+		if err != nil {
+			return err
+		}
+		req.SetBasicAuth(url.QueryEscape(s.ClientID), url.QueryEscape(secret))
+		return nil
+	}
+	if s.isTrustedGateway() {
+		tok, err := s.readGatewayServiceToken()
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+string(tok))
+		return nil
+	}
+	return auth.ErrUnavailable
+}
+
 func (s *serviceConfig) fetchCredentialPayload(ctx context.Context, conn beesuh.Connection, refreshReason, previousAccountID string) (resolvedCredentialPayload, error) {
 	if s.CredentialResolverURL == "" {
 		return resolvedCredentialPayload{}, beesuh.ErrConnectionUnavailable
-	}
-	secret, err := s.readClientSecret()
-	if err != nil {
-		return resolvedCredentialPayload{}, err
 	}
 	reqBody, err := json.Marshal(struct {
 		ConnectionID      string `json:"connection_id"`
@@ -82,7 +99,9 @@ func (s *serviceConfig) fetchCredentialPayload(ctx context.Context, conn beesuh.
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.SetBasicAuth(url.QueryEscape(s.ClientID), url.QueryEscape(secret))
+	if err := s.setOutboundServiceAuth(req); err != nil {
+		return resolvedCredentialPayload{}, err
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -138,6 +157,9 @@ func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Conne
 		if resolved.AuthKind == "codex_oauth" || resolved.CodexAccessToken != "" {
 			accessToken := resolved.CodexAccessToken
 			if accessToken == "" {
+				accessToken = resolved.AccessToken
+			}
+			if accessToken == "" {
 				accessToken = resolved.BearerToken
 			}
 			initial := model.CodexAuthTokens{
@@ -163,6 +185,9 @@ func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Conne
 					}
 					tok := refreshed.CodexAccessToken
 					if tok == "" {
+						tok = refreshed.AccessToken
+					}
+					if tok == "" {
 						tok = refreshed.BearerToken
 					}
 					out := model.CodexAuthTokens{
@@ -177,22 +202,30 @@ func (s *serviceConfig) resolveCredential(ctx context.Context, conn beesuh.Conne
 				},
 			}, nil
 		}
-		if !validBearer(resolved.BearerToken) {
+		bearerTok := resolved.BearerToken
+		if bearerTok == "" {
+			bearerTok = resolved.AccessToken
+		}
+		if !validBearer(bearerTok) {
 			return beesuh.Credential{}, auth.ErrInvalidCredentials
 		}
 		return beesuh.Credential{
-			HTTPClient: newBearerHTTPClient(resolved.BearerToken),
+			HTTPClient: newBearerHTTPClient(bearerTok),
 			AccountID:  resolved.AccountID,
 		}, nil
 	case "tool_gateway":
 		if !secureEndpoint(resolved.ToolEndpoint) {
 			return beesuh.Credential{}, auth.ErrUnavailable
 		}
-		if resolved.BearerToken != "" && !validBearer(resolved.BearerToken) {
+		bearerTok := resolved.BearerToken
+		if bearerTok == "" {
+			bearerTok = resolved.AccessToken
+		}
+		if bearerTok != "" && !validBearer(bearerTok) {
 			return beesuh.Credential{}, auth.ErrInvalidCredentials
 		}
 		return beesuh.Credential{
-			ToolExecutor: newWebhookToolExecutor(conn, resolved.ToolEndpoint, resolved.BearerToken),
+			ToolExecutor: newWebhookToolExecutor(conn, resolved.ToolEndpoint, bearerTok),
 			AccountID:    resolved.AccountID,
 		}, nil
 	default:
@@ -287,14 +320,9 @@ func newWebhookToolExecutor(conn beesuh.Connection, endpoint, bearerToken string
 }
 
 // postOutcome delivers async run outcomes (terminal or awaiting_approval) to
-// the configured OutcomeWebhookURL using HTTP Basic client auth.
+// the configured OutcomeWebhookURL.
 func (s *serviceConfig) postOutcome(ctx context.Context, out beesuh.Outcome) {
 	if s.OutcomeWebhookURL == "" {
-		return
-	}
-	secret, err := s.readClientSecret()
-	if err != nil {
-		slog.Error("beesuh: outcome webhook secret unreadable", "error", err)
 		return
 	}
 	body, err := json.Marshal(out)
@@ -311,7 +339,10 @@ func (s *serviceConfig) postOutcome(ctx context.Context, out beesuh.Outcome) {
 		idemKey += ":" + out.PendingApproval.CallID
 	}
 	req.Header.Set("Idempotency-Key", idemKey)
-	req.SetBasicAuth(url.QueryEscape(s.ClientID), url.QueryEscape(secret))
+	if err := s.setOutboundServiceAuth(req); err != nil {
+		slog.Error("beesuh: outcome webhook auth unavailable", "error", err)
+		return
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		slog.Error("beesuh: outcome webhook delivery failed", "workspace", out.WorkspaceID, "request", out.RequestID, "error", err)

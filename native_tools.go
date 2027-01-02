@@ -299,12 +299,16 @@ func (r *Runtime) nativeTool(ctx context.Context, req Request, call model.ToolCa
 			if req.ToolConnectionID == "" {
 				return nil, errors.Join(ErrForbidden, errors.New("beesuh: tool gateway connection is required"))
 			}
-			unlock, err := r.lockSession(ctx, "connection\x00"+req.ToolConnectionID)
+			lockKey := "connection\x00" + req.ToolConnectionID
+			if r.opts.ExternalConnections {
+				lockKey = "connection\x00" + req.WorkspaceID + "\x00" + req.ToolConnectionID
+			}
+			unlock, err := r.lockSession(ctx, lockKey)
 			if err != nil {
 				return nil, err
 			}
 			defer unlock()
-			connection, err := r.lookupConnection(ctx, req.ToolConnectionID)
+			connection, err := r.lookupTargetConnection(ctx, req.ToolConnectionID, "tool_gateway", "")
 			if err != nil {
 				return nil, err
 			}

@@ -401,7 +401,7 @@ func (r *Runtime) nativeLoop(ctx context.Context, req Request, sessionID string,
 		tools = make([]model.Tool, 0, len(baseTools))
 		var activeGateway *toolgateway.Gateway
 		if req.ToolConnectionID != "" {
-			c, err := r.lookupConnection(ctx, req.ToolConnectionID)
+			c, err := r.lookupTargetConnection(ctx, req.ToolConnectionID, "tool_gateway", "")
 			if err != nil {
 				return nil, err
 			}
@@ -860,12 +860,14 @@ func (r *Runtime) Providers(ctx context.Context) ([]ProviderInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows, err := r.query(ctx, `SELECT id,target_id FROM connections WHERE organization_id=? AND user_id=? AND workspace_id=? AND kind='provider' AND state='ready' AND credential_ref<>'' ORDER BY id`, p.OrganizationID, p.UserID, p.WorkspaceID)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			allowed[row[1].(string)] = append(allowed[row[1].(string)], row[0].(string))
+		if !r.opts.ExternalConnections {
+			rows, err := r.query(ctx, `SELECT id,target_id FROM connections WHERE organization_id=? AND user_id=? AND workspace_id=? AND kind='provider' AND state='ready' AND credential_ref<>'' ORDER BY id`, p.OrganizationID, p.UserID, p.WorkspaceID)
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range rows {
+				allowed[row[1].(string)] = append(allowed[row[1].(string)], row[0].(string))
+			}
 		}
 	}
 	ids := make([]string, 0, len(r.native.opts.Providers))
@@ -939,12 +941,16 @@ func (r *Runtime) completeModel(ctx context.Context, req Request, sessionID, sta
 	client := n.clients[n.selectedProviderFor(req)]
 	var activeConnection Connection
 	if r.opts.RequireIdentity {
-		unlock, err := r.lockSession(ctx, "connection\x00"+req.ConnectionID)
+		lockKey := "connection\x00" + req.ConnectionID
+		if r.opts.ExternalConnections {
+			lockKey = "connection\x00" + req.WorkspaceID + "\x00" + req.ConnectionID
+		}
+		unlock, err := r.lockSession(ctx, lockKey)
 		if err != nil {
 			return model.Response{}, "", err
 		}
 		defer unlock()
-		c, err := r.lookupConnection(ctx, req.ConnectionID)
+		c, err := r.lookupTargetConnection(ctx, req.ConnectionID, "provider", req.Provider)
 		if err != nil {
 			return model.Response{}, "", err
 		}
@@ -971,7 +977,7 @@ func (r *Runtime) completeModel(ctx context.Context, req Request, sessionID, sta
 					if err := r.CheckManagedOwner(tokenCtx); err != nil {
 						return err
 					}
-					current, err := r.lookupConnection(tokenCtx, c.ID)
+					current, err := r.lookupTargetConnection(tokenCtx, c.ID, c.Kind, c.TargetID)
 					if err != nil {
 						return auth.ErrForbidden
 					}

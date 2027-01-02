@@ -63,7 +63,7 @@ func TestPeerAffinityRelayBodyPeekAntiSpoofAndNoMutationFallback(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"handled_by": "peer-a"})
 	})
-	wrapped := gatePeerAffinityAuth(relay.Wrap(stripPeerHopHeader(localHandler)), bearer)
+	wrapped := gatePeerAffinityAuth(relay.Wrap(stripPeerHopHeader(localHandler)), func() ([]byte, error) { return bearer, nil })
 
 	// 0. Unauthenticated request is rejected before body peek or peer relay.
 	bodyJSON := `{"workspace_id":"ws1","session_key":"` + keyForB + `","request_id":"r1","message":"hello"}`

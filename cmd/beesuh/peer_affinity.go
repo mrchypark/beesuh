@@ -142,27 +142,44 @@ func stripPeerHopHeader(next http.Handler) http.Handler {
 }
 
 // gatePeerAffinityAuth rejects unauthenticated requests and caps request bodies
-// before peer affinity peeks bodies or relays requests across pods.
-func gatePeerAffinityAuth(next http.Handler, staticToken []byte) http.Handler {
-	var expectedStatic [32]byte
-	checkStatic := len(staticToken) > 0
-	if checkStatic {
-		expectedStatic = sha256.Sum256(staticToken)
+// before peer affinity peeks bodies or relays requests across pods. When
+// tokenSource is non-nil, the presented token is verified in constant time
+// against tokenSource() on every request (supporting live token rotation).
+func gatePeerAffinityAuth(next http.Handler, tokenSource func() ([]byte, error), authHeader ...string) http.Handler {
+	hdrName := "Authorization"
+	if len(authHeader) > 0 && strings.TrimSpace(authHeader[0]) != "" {
+		hdrName = strings.TrimSpace(authHeader[0])
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		vals := r.Header.Values("Authorization")
+		vals := r.Header.Values(hdrName)
 		if len(vals) != 1 {
 			http.Error(w, `{"state":"failed","error":"authorization required"}`, http.StatusUnauthorized)
 			return
 		}
-		parts := strings.Fields(vals[0])
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || !validBearer(parts[1]) {
+		raw := strings.TrimSpace(vals[0])
+		if strings.EqualFold(hdrName, "Authorization") {
+			parts := strings.Fields(raw)
+			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+				http.Error(w, `{"state":"failed","error":"authorization required"}`, http.StatusUnauthorized)
+				return
+			}
+			raw = parts[1]
+		} else if parts := strings.Fields(raw); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			raw = parts[1]
+		}
+		if !validBearer(raw) {
 			http.Error(w, `{"state":"failed","error":"authorization required"}`, http.StatusUnauthorized)
 			return
 		}
-		if checkStatic {
-			got := sha256.Sum256([]byte(parts[1]))
-			if subtle.ConstantTimeCompare(got[:], expectedStatic[:]) != 1 {
+		if tokenSource != nil {
+			expected, err := tokenSource()
+			if err != nil || len(expected) == 0 {
+				http.Error(w, `{"state":"failed","error":"authorization unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			wantHash := sha256.Sum256(expected)
+			gotHash := sha256.Sum256([]byte(raw))
+			if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
 				http.Error(w, `{"state":"failed","error":"authorization required"}`, http.StatusUnauthorized)
 				return
 			}

@@ -156,7 +156,11 @@ func (r *Runtime) bindRequest(ctx context.Context, req *Request) error {
 	if req.ConnectionID == "" {
 		return ErrConnectionUnavailable
 	}
-	c, err := r.lookupConnection(ctx, req.ConnectionID)
+	providerTarget := req.Provider
+	if r.opts.ExternalConnections && providerTarget == "" {
+		providerTarget = r.native.selectedProviderFor(*req)
+	}
+	c, err := r.lookupTargetConnection(ctx, req.ConnectionID, "provider", providerTarget)
 	if err != nil {
 		return err
 	}
@@ -165,7 +169,7 @@ func (r *Runtime) bindRequest(ctx context.Context, req *Request) error {
 	}
 	req.Provider = c.TargetID
 	if req.ToolConnectionID != "" {
-		c, err = r.lookupConnection(ctx, req.ToolConnectionID)
+		c, err = r.lookupTargetConnection(ctx, req.ToolConnectionID, "tool_gateway", "")
 		if err != nil {
 			return err
 		}
@@ -323,7 +327,7 @@ func (r *Runtime) connectionAuthError(ctx context.Context, c Connection, err err
 	}
 	invalid := errors.Is(err, auth.ErrInvalidCredentials) || errors.Is(err, ErrConnectionUnavailable)
 	if invalid {
-		if c.State == "ready" {
+		if !r.opts.ExternalConnections && c.State == "ready" {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			if e := r.mutate(cleanup, []rhiza.SQLStatement{{SQL: `UPDATE connections SET state='needs_login',generation=generation+1 WHERE id=? AND organization_id=? AND user_id=? AND workspace_id=? AND generation=? AND state='ready'`, Args: []any{c.ID, c.OrganizationID, c.UserID, c.WorkspaceID, c.Generation}, ExpectedRowsAffected: one()}}); e != nil {

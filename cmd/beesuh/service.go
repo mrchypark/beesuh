@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,22 +34,107 @@ type serviceEventIngestConfig struct {
 	Audiences        []string `json:"audiences,omitempty"`
 }
 
-// Only trusted OAuth2/OIDC issuer settings belong in this file.
+// serviceGatewayAuthConfig configures single-boundary authentication behind a
+// trusted upstream gateway/PEP (service token + verified identity headers).
+type serviceGatewayAuthConfig struct {
+	ServiceTokenFile    string `json:"service_token_file"`
+	TokenHeader         string `json:"token_header,omitempty"`
+	OrganizationHeader  string `json:"organization_header,omitempty"`
+	WorkspaceHeader     string `json:"workspace_header,omitempty"`
+	UserHeader          string `json:"user_header,omitempty"`
+	AgentInstanceHeader string `json:"agent_instance_header,omitempty"`
+	RequireOrganization bool   `json:"require_organization,omitempty"`
+}
+
+// Only trusted OAuth2/OIDC issuer or upstream gateway settings belong in this file.
 type serviceConfig struct {
-	Issuer                string                              `json:"issuer"`
-	IntrospectionURL      string                              `json:"introspection_url"`
-	UserInfoURL           string                              `json:"userinfo_url"`
+	AuthMode              string                              `json:"auth_mode,omitempty"`
+	GatewayAuth           *serviceGatewayAuthConfig           `json:"gateway_auth,omitempty"`
+	ExternalConnections   bool                                `json:"external_connections,omitempty"`
+	Issuer                string                              `json:"issuer,omitempty"`
+	IntrospectionURL      string                              `json:"introspection_url,omitempty"`
+	UserInfoURL           string                              `json:"userinfo_url,omitempty"`
 	DelegatedAuthURL      string                              `json:"delegated_auth_url,omitempty"`
 	CredentialResolverURL string                              `json:"credential_resolver_url,omitempty"`
 	OutcomeWebhookURL     string                              `json:"outcome_webhook_url,omitempty"`
 	ToolGateways          map[string]serviceToolGatewayConfig `json:"tool_gateways,omitempty"`
 	EventIngest           *serviceEventIngestConfig           `json:"event_ingest,omitempty"`
-	ClientID              string                              `json:"client_id"`
-	ClientSecretFile      string                              `json:"client_secret_file"`
+	ClientID              string                              `json:"client_id,omitempty"`
+	ClientSecretFile      string                              `json:"client_secret_file,omitempty"`
 	Audience              string                              `json:"audience,omitempty"`
 	Audiences             []string                            `json:"audiences,omitempty"`
-	RequiredScopes        []string                            `json:"required_scopes"`
+	RequiredScopes        []string                            `json:"required_scopes,omitempty"`
 	client                *http.Client
+}
+
+const (
+	serviceAuthModeOIDC           = "oidc"
+	serviceAuthModeTrustedGateway = "trusted_gateway"
+)
+
+func (s *serviceConfig) isTrustedGateway() bool {
+	return s != nil && s.AuthMode == serviceAuthModeTrustedGateway
+}
+
+func (s *serviceConfig) gatewayTokenHeader() string {
+	if s == nil || s.GatewayAuth == nil || strings.TrimSpace(s.GatewayAuth.TokenHeader) == "" {
+		return "Authorization"
+	}
+	return strings.TrimSpace(s.GatewayAuth.TokenHeader)
+}
+
+func (s *serviceConfig) gatewayOrgHeader() string {
+	if s == nil || s.GatewayAuth == nil || strings.TrimSpace(s.GatewayAuth.OrganizationHeader) == "" {
+		return "X-Organization-ID"
+	}
+	return strings.TrimSpace(s.GatewayAuth.OrganizationHeader)
+}
+
+func (s *serviceConfig) gatewayWorkspaceHeader() string {
+	if s == nil || s.GatewayAuth == nil || strings.TrimSpace(s.GatewayAuth.WorkspaceHeader) == "" {
+		return "X-Workspace-ID"
+	}
+	return strings.TrimSpace(s.GatewayAuth.WorkspaceHeader)
+}
+
+func (s *serviceConfig) gatewayUserHeader() string {
+	if s == nil || s.GatewayAuth == nil || strings.TrimSpace(s.GatewayAuth.UserHeader) == "" {
+		return "X-User-ID"
+	}
+	return strings.TrimSpace(s.GatewayAuth.UserHeader)
+}
+
+func (s *serviceConfig) gatewayAgentInstanceHeader() string {
+	if s == nil || s.GatewayAuth == nil || strings.TrimSpace(s.GatewayAuth.AgentInstanceHeader) == "" {
+		return "X-Agent-Instance-ID"
+	}
+	return strings.TrimSpace(s.GatewayAuth.AgentInstanceHeader)
+}
+
+func validHeaderName(h string) bool {
+	if h == "" {
+		return true
+	}
+	if len(h) > 64 {
+		return false
+	}
+	for _, c := range h {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *serviceConfig) readGatewayServiceToken() ([]byte, error) {
+	if s.GatewayAuth == nil || s.GatewayAuth.ServiceTokenFile == "" {
+		return nil, beesuh.ErrUnauthenticated
+	}
+	tok, err := readManagedToken(s.GatewayAuth.ServiceTokenFile)
+	if err != nil {
+		return nil, auth.ErrUnavailable
+	}
+	return tok, nil
 }
 
 func serviceUserID(issuer, subject string) string {
@@ -136,19 +222,55 @@ func loadService(filename string) (*serviceConfig, error) {
 	}
 	defer f.Close()
 	var s serviceConfig
-	if decodeServiceJSON(f, 1<<20, &s) != nil || !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) || (s.CredentialResolverURL != "" && !secureEndpoint(s.CredentialResolverURL)) || (s.OutcomeWebhookURL != "" && !secureEndpoint(s.OutcomeWebhookURL)) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validScopes(s.RequiredScopes) {
+	if decodeServiceJSON(f, 1<<20, &s) != nil {
 		return nil, errors.New("invalid OAuth service configuration")
 	}
-	if s.Audience != "" && !validServiceText(s.Audience) {
+	if (s.DelegatedAuthURL != "" && !secureEndpoint(s.DelegatedAuthURL)) ||
+		(s.CredentialResolverURL != "" && !secureEndpoint(s.CredentialResolverURL)) ||
+		(s.OutcomeWebhookURL != "" && !secureEndpoint(s.OutcomeWebhookURL)) {
 		return nil, errors.New("invalid OAuth service configuration")
 	}
-	if !validServiceTexts(s.Audiences) || len(s.effectiveAudiences()) == 0 {
-		return nil, errors.New("invalid OAuth service configuration")
+	if s.ExternalConnections && s.CredentialResolverURL == "" {
+		return nil, errors.New("external_connections requires credential_resolver_url")
 	}
-	if s.EventIngest != nil {
-		if len(s.EventIngest.AllowedClientIDs) == 0 || !validServiceTexts(s.EventIngest.AllowedClientIDs) || !validScopes(s.EventIngest.RequiredScopes) || hasScopes(strings.Join(s.EventIngest.RequiredScopes, " "), []string{"openid"}) || !validServiceTexts(s.EventIngest.Audiences) {
+	switch s.AuthMode {
+	case "", serviceAuthModeOIDC:
+		s.AuthMode = serviceAuthModeOIDC
+		if s.GatewayAuth != nil {
+			return nil, errors.New("gateway_auth requires auth_mode trusted_gateway")
+		}
+		if !secureEndpoint(s.Issuer) || !secureEndpoint(s.IntrospectionURL) || !secureEndpoint(s.UserInfoURL) || !validServiceText(s.ClientID) || s.ClientSecretFile == "" || !validScopes(s.RequiredScopes) {
 			return nil, errors.New("invalid OAuth service configuration")
 		}
+		if s.Audience != "" && !validServiceText(s.Audience) {
+			return nil, errors.New("invalid OAuth service configuration")
+		}
+		if !validServiceTexts(s.Audiences) || len(s.effectiveAudiences()) == 0 {
+			return nil, errors.New("invalid OAuth service configuration")
+		}
+		if s.EventIngest != nil {
+			if len(s.EventIngest.AllowedClientIDs) == 0 || !validServiceTexts(s.EventIngest.AllowedClientIDs) || !validScopes(s.EventIngest.RequiredScopes) || hasScopes(strings.Join(s.EventIngest.RequiredScopes, " "), []string{"openid"}) || !validServiceTexts(s.EventIngest.Audiences) {
+				return nil, errors.New("invalid OAuth service configuration")
+			}
+		}
+	case serviceAuthModeTrustedGateway:
+		if s.GatewayAuth == nil || strings.TrimSpace(s.GatewayAuth.ServiceTokenFile) == "" {
+			return nil, errors.New("trusted_gateway auth_mode requires gateway_auth.service_token_file")
+		}
+		if !validHeaderName(s.GatewayAuth.TokenHeader) || !validHeaderName(s.GatewayAuth.OrganizationHeader) || !validHeaderName(s.GatewayAuth.WorkspaceHeader) || !validHeaderName(s.GatewayAuth.UserHeader) || !validHeaderName(s.GatewayAuth.AgentInstanceHeader) {
+			return nil, errors.New("invalid gateway_auth header name")
+		}
+		if s.Issuer != "" || s.IntrospectionURL != "" || s.UserInfoURL != "" || s.EventIngest != nil || s.Audience != "" || len(s.Audiences) > 0 || len(s.RequiredScopes) > 0 {
+			return nil, errors.New("trusted_gateway auth_mode cannot be combined with OIDC introspection fields")
+		}
+		if (s.ClientID != "" && s.ClientSecretFile == "") || (s.ClientID == "" && s.ClientSecretFile != "") {
+			return nil, errors.New("client_id and client_secret_file must be configured together")
+		}
+		if s.ClientID != "" && !validServiceText(s.ClientID) {
+			return nil, errors.New("invalid client_id")
+		}
+	default:
+		return nil, errors.New("unsupported auth_mode")
 	}
 	s.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: noServiceRedirect}
 	return &s, nil
@@ -227,12 +349,9 @@ func (s *serviceConfig) oauth(ctx context.Context, endpoint string, form url.Val
 	req.Header.Set("Accept", "application/json")
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		v, e := s.readClientSecret()
-		if e != nil {
+		if e := s.setOutboundServiceAuth(req); e != nil {
 			return e
 		}
-		// RFC 6749 section 2.3.1 encodes both components before HTTP Basic.
-		req.SetBasicAuth(url.QueryEscape(s.ClientID), url.QueryEscape(v))
 	} else {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
@@ -348,12 +467,91 @@ func (s *serviceConfig) inspect(ctx context.Context, token string, audiences, sc
 
 type serviceAccessKey struct{}
 type serviceAuthModeKey struct{}
+type serviceGatewayPrincipalKey struct{}
+type serviceGatewayTokenHashKey struct{}
 
 const serviceAuthModeM2MEventIngest = "m2m_event_ingest"
+
+func singleHeader(r *http.Request, name string) (string, bool, error) {
+	vals := r.Header.Values(name)
+	if len(vals) == 0 {
+		return "", false, nil
+	}
+	if len(vals) != 1 {
+		return "", false, beesuh.ErrUnauthenticated
+	}
+	v := strings.TrimSpace(vals[0])
+	if !validServiceText(v) {
+		return "", false, beesuh.ErrUnauthenticated
+	}
+	return v, true, nil
+}
+
+func (s *serviceConfig) authenticateTrustedGateway(r *http.Request) (beesuh.Principal, error) {
+	expectedToken, err := s.readGatewayServiceToken()
+	if err != nil {
+		return beesuh.Principal{}, err
+	}
+	hdrName := s.gatewayTokenHeader()
+	vals := r.Header.Values(hdrName)
+	if len(vals) != 1 {
+		return beesuh.Principal{}, beesuh.ErrUnauthenticated
+	}
+	raw := strings.TrimSpace(vals[0])
+	if strings.EqualFold(hdrName, "Authorization") {
+		parts := strings.Fields(raw)
+		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+			return beesuh.Principal{}, beesuh.ErrUnauthenticated
+		}
+		raw = parts[1]
+	} else if parts := strings.Fields(raw); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		raw = parts[1]
+	}
+	if !validBearer(raw) {
+		return beesuh.Principal{}, beesuh.ErrUnauthenticated
+	}
+	wantHash := sha256.Sum256(expectedToken)
+	gotHash := sha256.Sum256([]byte(raw))
+	if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
+		return beesuh.Principal{}, beesuh.ErrUnauthenticated
+	}
+
+	orgID, hasOrg, err := singleHeader(r, s.gatewayOrgHeader())
+	if err != nil || (s.GatewayAuth.RequireOrganization && !hasOrg) {
+		return beesuh.Principal{}, beesuh.ErrUnauthenticated
+	}
+	wsID, hasWS, err := singleHeader(r, s.gatewayWorkspaceHeader())
+	if err != nil || !hasWS {
+		return beesuh.Principal{}, beesuh.ErrUnauthenticated
+	}
+	userID, hasUser, err := singleHeader(r, s.gatewayUserHeader())
+	if err != nil || !hasUser {
+		return beesuh.Principal{}, beesuh.ErrUnauthenticated
+	}
+	agentInstID, _, err := singleHeader(r, s.gatewayAgentInstanceHeader())
+	if err != nil {
+		return beesuh.Principal{}, beesuh.ErrUnauthenticated
+	}
+
+	p := beesuh.Principal{
+		OrganizationID:  orgID,
+		WorkspaceID:     wsID,
+		UserID:          userID,
+		AgentInstanceID: agentInstID,
+	}
+	ctx := context.WithValue(r.Context(), serviceAuthModeKey{}, serviceAuthModeTrustedGateway)
+	ctx = context.WithValue(ctx, serviceGatewayPrincipalKey{}, p)
+	ctx = context.WithValue(ctx, serviceGatewayTokenHashKey{}, gotHash)
+	*r = *r.WithContext(ctx)
+	return p, nil
+}
 
 // Request-scoped only: no token cache indexed by user, no persistence, and no
 // restart/background execution without a fresh authenticated request.
 func (s *serviceConfig) authenticate(r *http.Request) (beesuh.Principal, error) {
+	if s.isTrustedGateway() {
+		return s.authenticateTrustedGateway(r)
+	}
 	parts := strings.Fields(r.Header.Get("Authorization"))
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || !validBearer(parts[1]) {
 		return beesuh.Principal{}, beesuh.ErrUnauthenticated
@@ -469,6 +667,26 @@ func (s *serviceConfig) verifyEventIngestM2MToken(ctx context.Context, token str
 }
 
 func (s *serviceConfig) authorize(ctx context.Context, p beesuh.Principal) error {
+	if s.isTrustedGateway() {
+		if mode, _ := ctx.Value(serviceAuthModeKey{}).(string); mode != serviceAuthModeTrustedGateway {
+			return beesuh.ErrUnauthenticated
+		}
+		verified, ok := ctx.Value(serviceGatewayPrincipalKey{}).(beesuh.Principal)
+		if !ok || verified != p {
+			return beesuh.ErrForbidden
+		}
+		currentTok, err := s.readGatewayServiceToken()
+		if err != nil {
+			return err
+		}
+		if reqHash, hasHash := ctx.Value(serviceGatewayTokenHashKey{}).([32]byte); hasHash {
+			curHash := sha256.Sum256(currentTok)
+			if subtle.ConstantTimeCompare(reqHash[:], curHash[:]) != 1 {
+				return beesuh.ErrUnauthenticated
+			}
+		}
+		return nil
+	}
 	token, _ := ctx.Value(serviceAccessKey{}).(string)
 	if mode, _ := ctx.Value(serviceAuthModeKey{}).(string); mode == serviceAuthModeM2MEventIngest {
 		c, e := s.verifyEventIngestM2MToken(ctx, token)
@@ -491,6 +709,41 @@ func (s *serviceConfig) authorize(ctx context.Context, p beesuh.Principal) error
 }
 
 func (s *serviceConfig) prepareAsync(ctx context.Context, p beesuh.Principal) (context.Context, error) {
+	if s.isTrustedGateway() {
+		if !validServiceText(p.WorkspaceID) || !validServiceText(p.UserID) {
+			return nil, beesuh.ErrForbidden
+		}
+		if s.GatewayAuth.RequireOrganization && !validServiceText(p.OrganizationID) {
+			return nil, beesuh.ErrForbidden
+		}
+		if _, err := s.readGatewayServiceToken(); err != nil {
+			return nil, err
+		}
+		if s.DelegatedAuthURL != "" {
+			form := url.Values{
+				"grant_type":   {"urn:ietf:params:oauth:grant-type:delegated-agent"},
+				"user_id":      {p.UserID},
+				"workspace_id": {p.WorkspaceID},
+			}
+			if p.OrganizationID != "" {
+				form.Set("organization_id", p.OrganizationID)
+			}
+			if p.AgentInstanceID != "" {
+				form.Set("agent_instance_id", p.AgentInstanceID)
+			}
+			var resp struct {
+				Active bool `json:"active"`
+			}
+			if err := s.oauth(ctx, s.DelegatedAuthURL, form, "", &resp); err != nil {
+				return nil, err
+			}
+			if !resp.Active {
+				return nil, beesuh.ErrForbidden
+			}
+		}
+		out := context.WithValue(ctx, serviceAuthModeKey{}, serviceAuthModeTrustedGateway)
+		return context.WithValue(out, serviceGatewayPrincipalKey{}, p), nil
+	}
 	if s.DelegatedAuthURL == "" {
 		return nil, auth.ErrUnavailable
 	}
@@ -588,6 +841,7 @@ func (s *serviceConfig) configure(o *beesuh.Options) error {
 		}
 	}
 	o.RequireIdentity = true
+	o.ExternalConnections = s.ExternalConnections
 	o.Authorize = s.authorize
 	if s.CredentialResolverURL != "" {
 		o.ResolveCredential = s.resolveCredential
@@ -596,7 +850,7 @@ func (s *serviceConfig) configure(o *beesuh.Options) error {
 			return beesuh.Credential{}, beesuh.ErrConnectionUnavailable
 		}
 	}
-	if s.DelegatedAuthURL != "" {
+	if s.DelegatedAuthURL != "" || s.isTrustedGateway() {
 		o.PrepareAsync = s.prepareAsync
 	}
 	if s.OutcomeWebhookURL != "" {

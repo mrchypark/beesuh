@@ -97,7 +97,16 @@ func serveManagedMultiWorker(ctx context.Context, address string, tokenFile stri
 	if relayErr != nil {
 		return relayErr
 	}
-	apiHandler := gatePeerAffinityAuth(relay.Wrap(stripPeerHopHeader(api)), token)
+	authHdr := ""
+	var tokenSource func() ([]byte, error)
+	if cfg.service != nil && cfg.service.isTrustedGateway() {
+		authHdr = cfg.service.gatewayTokenHeader()
+		tokenSource = cfg.service.readGatewayServiceToken
+	} else if len(token) > 0 {
+		staticCopy := append([]byte(nil), token...)
+		tokenSource = func() ([]byte, error) { return staticCopy, nil }
+	}
+	apiHandler := gatePeerAffinityAuth(relay.Wrap(stripPeerHopHeader(api)), tokenSource, authHdr)
 
 	probes := passiveHandler(managedHost.Host())
 	mux := http.NewServeMux()

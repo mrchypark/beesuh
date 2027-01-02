@@ -75,6 +75,11 @@ type Options struct {
 	// background async tasks so host control planes can bridge notifications,
 	// approval queues, or chat replies without polling.
 	OnOutcome func(context.Context, Outcome)
+	// ExternalConnections treats the host's ResolveCredential service as the
+	// sole source of truth for external provider and tool-gateway connections,
+	// bypassing Beesuh's local connections table. Requires RequireIdentity and
+	// ResolveCredential.
+	ExternalConnections bool
 	// WorkerID enables Active-Active multi-worker mode with durable per-session
 	// and per-target distributed leases. Leave empty for single-owner mode.
 	WorkerID string
@@ -212,6 +217,9 @@ func openRuntime(ctx context.Context, opts Options, db runtimeDB) (*Runtime, err
 		// target can never be resolved. Advertising those tools would consume model
 		// turns before reporting a misconfiguration.
 		return nil, errors.New("beesuh: named tool gateway targets require service mode")
+	}
+	if opts.ExternalConnections && (!opts.RequireIdentity || opts.ResolveCredential == nil) {
+		return nil, errors.New("beesuh: ExternalConnections requires RequireIdentity and ResolveCredential")
 	}
 
 	if (direct && opts.DataDir == "") || strings.TrimSpace(opts.BackendID) == "" || len(opts.BackendID) > 256 || opts.MaxConcurrent < 1 || opts.MaxWaiting < 0 || opts.MaxConcurrent > 1024 || opts.MaxWaiting > 10000 || opts.MaxConcurrentPerWorkspace < 0 || opts.MaxConcurrentPerWorkspace > opts.MaxConcurrent {
